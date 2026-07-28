@@ -1,0 +1,15 @@
+# app_scheduler dependencies
+# Install: pip install -r requirements.txt
+
+# Job scheduling (BlockingScheduler, CronTrigger)
+APScheduler==3.11.0
+
+# HTTP calls to the app endpoints
+requests==2.34.2
+
+# IANA timezone data for zoneinfo (Asia/Jakarta) on systems without a system tzdb
+tzdata==2025.2
+
+# Fallback timezone lib used only if zoneinfo is unavailable (Python < 3.9).
+# Not needed on Python 3.9+ — uncomment if running on an older interpreter.
+# pytz==2025.2
