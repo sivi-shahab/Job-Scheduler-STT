@@ -17,7 +17,21 @@ psycopg2-binary==2.9.9
 
 # HTTP client -- scheduler_jobs.py (job3: panggil App A :8002/:8010,
 # App B :4000 -- lihat docstring asli "Butuh: library `requests`")
-requests==2.32.3
+requests==2.34.2
+
+# [TAMBAH] Job scheduling -- run_scheduler.py TIDAK memanggil fungsi
+# penjadwalan APScheduler secara langsung (diganti cek waktu manual +
+# cron sistem), TAPI tetap WAJIB terpasang: `from scheduler_jobs import
+# job3` mengharuskan Python menjalankan SEMUA import level-atas di file
+# itu terlebih dulu -- termasuk `from apscheduler... import
+# BlockingScheduler` yang kemungkinan masih ada di scheduler_jobs.py.
+# Tanpa ini: ModuleNotFoundError saat run_scheduler.py coba impor job3.
+APScheduler==3.11.0
+
+# [TAMBAH] IANA timezone data untuk zoneinfo (Asia/Jakarta) -- perlu di
+# sistem/container yang tidak punya tzdb bawaan. Kemungkinan dipakai
+# scheduler_jobs.py untuk urusan WIB.
+tzdata==2025.2
 
 # --- Khusus refresh_recording_tms_api.py (Job 1) ---
 # Baca .env otomatis lewat Settings(BaseSettings) -- BEDA mekanisme dari
