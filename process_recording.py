@@ -23,7 +23,8 @@ SQL_QUERY = os.getenv(
     """
     SELECT tiket_id, file_path
     FROM dashboard.recording_tms_api
-    WHERE status_data IS DISTINCT FROM 'succeeded'
+    WHERE DATE(inserted_at) = CURRENT_DATE
+    AND status_data IS DISTINCT FROM 'succeeded'
     """
 )
 ROW_LIMIT = int(os.getenv("ROW_LIMIT", "0"))  # 0 = no limit
