@@ -1,15 +1,28 @@
-# app_scheduler dependencies
-# Install: pip install -r requirements.txt
+# ==============================================================
+# requirements.txt -- run_scheduler.py, process_recordings.py,
+# refresh_recording_tms_api.py (Job 1), scheduler_jobs.py (Job 3)
+#
+# Catatan: fcntl adalah modul BAWAAN Python di Linux/Unix (dipakai
+# run_scheduler.py untuk locking) -- TIDAK perlu di-pip install,
+# dan TIDAK tersedia di Windows (server ini Linux, jadi aman).
+# ==============================================================
 
-# Job scheduling (BlockingScheduler, CronTrigger)
-APScheduler==3.11.0
+# .env loading -- run_scheduler.py & process_recordings.py
+python-dotenv==1.0.1
 
-# HTTP calls to the app endpoints
-requests==2.34.2
+# Koneksi PostgreSQL -- process_recordings.py & scheduler_jobs.py
+# (koneksi langsung via psycopg2), JUGA driver di balik SQLAlchemy
+# untuk refresh_recording_tms_api.py (lihat di bawah).
+psycopg2-binary==2.9.9
 
-# IANA timezone data for zoneinfo (Asia/Jakarta) on systems without a system tzdb
-tzdata==2025.2
+# HTTP client -- scheduler_jobs.py (job3: panggil App A :8002/:8010,
+# App B :4000 -- lihat docstring asli "Butuh: library `requests`")
+requests==2.32.3
 
-# Fallback timezone lib used only if zoneinfo is unavailable (Python < 3.9).
-# Not needed on Python 3.9+ — uncomment if running on an older interpreter.
-# pytz==2025.2
+# --- Khusus refresh_recording_tms_api.py (Job 1) ---
+# Baca .env otomatis lewat Settings(BaseSettings) -- BEDA mekanisme dari
+# python-dotenv yang dipakai script lain (load_dotenv() manual).
+pydantic-settings==2.5.2
+# Query lewat create_engine()/text() -- BUTUH psycopg2 di atas sebagai
+# driver aktual (SQLAlchemy sendiri tidak menyertakan driver database).
+sqlalchemy==2.0.35
