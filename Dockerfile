@@ -19,6 +19,8 @@ RUN apt-get update && apt-get install -y \
     ffmpeg \
     openssh-client \
     curl \
+    traceroute \
+    telnet \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
