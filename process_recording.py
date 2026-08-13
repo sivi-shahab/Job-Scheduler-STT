@@ -26,7 +26,6 @@ SQL_QUERY = os.getenv(
     WHERE DATE(inserted_at) = CURRENT_DATE
     AND status_data IS DISTINCT FROM 'succeeded'
     ORDER BY inserted_at DESC
-    LIMIT 5
     """
 )
 ROW_LIMIT = int(os.getenv("ROW_LIMIT", "0"))  # 0 = no limit
