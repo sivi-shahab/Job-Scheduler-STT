@@ -23,7 +23,7 @@ RUN python -m venv /pythonlibs/.venv
 RUN chown -R appuser:appuser /pythonlibs
 
 # Work directory
-WORKDIR /data/scheduler_jobs
+WORKDIR /data/app_scheduler
 
 # Prepare permission
 RUN chown -R appuser:appuser /data
