@@ -156,12 +156,11 @@ class _LockGuard:
 def run_job1() -> bool:
     log.info("START Job 1")
     cmd = [
-        "/home/sys-adm/miniconda3/bin/conda", "run", "-p", "/data/api_insert_table",
-        "--no-capture-output", "python", "refresh_recording_tms_api.py",
+        "python", "refresh_recording_tms_api.py",
         "--source-api", os.getenv("JOB1_SOURCE_API", "http://localhost:8888"),
     ]
     result = subprocess.run(
-        cmd, cwd="/data/api_insert_table/app",
+        cmd, cwd=os.getenv("JOB1_DIR", "/data/app_scheduler"),
         capture_output=True, text=True,
     )
     log.info("Job 1 stdout: %s", result.stdout[-2000:])
@@ -183,8 +182,7 @@ def run_job2() -> bool:
 
     log.info("START Job 2")
     cmd = [
-        "/home/sys-adm/miniconda3/bin/conda", "run", "-n", "process_recordings",
-        "--no-capture-output", "python", "process_recordings.py",
+        "python", "process_recordings.py",
     ]
     result = subprocess.run(
         cmd, cwd=os.getenv("JOB2_DIR", "/data/app_scheduler"),
