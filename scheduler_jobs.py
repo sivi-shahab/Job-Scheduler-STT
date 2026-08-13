@@ -182,7 +182,7 @@ def run_job2() -> bool:
 
     log.info("START Job 2")
     cmd = [
-        "python", "process_recordings.py",
+        "python", "process_recording.py",
     ]
     result = subprocess.run(
         cmd, cwd=os.getenv("JOB2_DIR", "/data/app_scheduler"),
