@@ -218,19 +218,41 @@ def run_job3() -> bool:
 JOB_RUNNERS = {"job1": run_job1, "job2": run_job2, "job3": run_job3}
 
 
-def main():
-    for job_name in JOB_SCHEDULE:
-        if not _is_scheduled_now(job_name):
-            continue
-        if _already_ran_today(job_name):
-            continue  # sudah jalan hari ini, jangan ulang di menit yang sama
+# def main():
+#     for job_name in JOB_SCHEDULE:
+#         if not _is_scheduled_now(job_name):
+#             continue
+#         if _already_ran_today(job_name):
+#             continue  # sudah jalan hari ini, jangan ulang di menit yang sama
 
-        with _LockGuard(job_name) as acquired:
-            if not acquired:
-                log.warning("SKIP %s: instance sebelumnya masih berjalan (lock aktif)", job_name)
+#         with _LockGuard(job_name) as acquired:
+#             if not acquired:
+#                 log.warning("SKIP %s: instance sebelumnya masih berjalan (lock aktif)", job_name)
+#                 continue
+#             success = JOB_RUNNERS[job_name]()
+#             _mark_ran_today(job_name, success)
+
+def main():
+    while True:
+        for job_name in JOB_SCHEDULE:
+            if not _is_scheduled_now(job_name):
                 continue
-            success = JOB_RUNNERS[job_name]()
-            _mark_ran_today(job_name, success)
+
+            if _already_ran_today(job_name):
+                continue
+
+            with _LockGuard(job_name) as acquired:
+                if not acquired:
+                    log.warning(
+                        "SKIP %s: instance sebelumnya masih berjalan (lock aktif)",
+                        job_name
+                    )
+                    continue
+
+                success = JOB_RUNNERS[job_name]()
+                _mark_ran_today(job_name, success)
+
+        time.sleep(60)
 
 
 if __name__ == "__main__":
