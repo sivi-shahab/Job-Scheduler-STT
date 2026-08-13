@@ -14,6 +14,13 @@ ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PATH="/pythonlibs/.venv/bin:$PATH"
 
+# Install requirement pacakage
+RUN apt-get update && apt-get install -y \
+    ffmpeg \
+    openssh-client \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create non-root user
 RUN useradd -m -u 101 appuser
 
