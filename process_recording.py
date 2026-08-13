@@ -25,6 +25,7 @@ SQL_QUERY = os.getenv(
     FROM dashboard.recording_tms_api
     WHERE DATE(inserted_at) = CURRENT_DATE
     AND status_data IS DISTINCT FROM 'succeeded'
+    ORDER BY inserted_at DESC
     LIMIT 5
     """
 )
