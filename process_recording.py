@@ -23,7 +23,7 @@ SQL_QUERY = os.getenv(
     """
     SELECT tiket_id, file_path
     FROM dashboard.recording_tms_api
-    WHERE DATE(inserted_at) = CURRENT_DATE
+    WHERE DATE(inserted_at) = CURRENT_DATE - INTERVAL '1 day'
     AND status_data IS DISTINCT FROM 'succeeded'
     ORDER BY inserted_at DESC
     """
