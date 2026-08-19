@@ -21,6 +21,7 @@ DB_DSN = os.getenv(
 SQL_QUERY = os.getenv(
     "SQL_QUERY",
     """
+
     SELECT tiket_id, file_path
     FROM dashboard.recording_tms_api
     WHERE DATE(inserted_at) = CURRENT_DATE - INTERVAL '1 day'
@@ -252,6 +253,8 @@ def main():
     q = SQL_QUERY if ROW_LIMIT == 0 else f"SELECT * FROM ({SQL_QUERY}) t LIMIT {ROW_LIMIT}"
 
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        log.info("DB target: %s", DB_DSN.split("@")[-1])
+        log.info("Query aktif:\n%s", q)
         cur.execute(q)
         rows = cur.fetchall()
 
