@@ -32,10 +32,10 @@ RUN python -m venv /pythonlibs/.venv
 RUN chown -R appuser:appuser /pythonlibs
 
 # Work directory
-WORKDIR /data/app_scheduler
+WORKDIR /app
 
 # Prepare permission
-RUN chown -R appuser:appuser /data
+RUN chown -R appuser:appuser /app
 
 # Copy source code
 COPY --chown=appuser:appuser refresh_recording_tms_api.py . 
