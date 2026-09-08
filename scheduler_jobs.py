@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# 
 """
 APScheduler:
 - 21:30 WIB: Job 1 (conda env /data/api_insert_table)  -> isi recording_tms_api
 - 21:35 WIB: Job 2 (conda env process_recordings)       -> proses recordings (set processed_at)
 - 05:00 WIB: Job 3 (HTTP) -> ambil daftar cashline (App A :8000) -> download PDF
-             (:8010 /api/downloads, streaming) -> upload_transcript (App B :4000).
-             HANYA context=cashline. Group by id, download semua file per grup,
-             upload semua file grup itu SEKALIGUS (1 request, banyak file).
+            (:8010 /api/downloads, streaming) -> upload_transcript (App B :4000).
+            HANYA context=cashline. Group by id, download semua file per grup,
+            upload semua file grup itu SEKALIGUS (1 request, banyak file).
 Aturan: Job 2 hanya dieksekusi bila Job 1 sukses di hari yang sama.
 
 Butuh: library `requests` di venv scheduler.
@@ -384,7 +385,7 @@ def job3():
         if not downloaded:
             fail_groups += 1
             logger.error("JOB-3: grup id=%s GAGAL total (0/%d file berhasil di-download)",
-                          group_key, len(group_items))
+                        group_key, len(group_items))
             continue
 
         try:
@@ -398,10 +399,10 @@ def job3():
         except Exception as e:
             fail_groups += 1
             logger.error("JOB-3: GAGAL upload grup id=%s (%d file terkumpul): %s",
-                          group_key, len(downloaded), e)
+                        group_key, len(downloaded), e)
 
     logger.info("JOB-3: selesai ok_groups=%s fail_groups=%s skip_item=%s",
-                 ok_groups, fail_groups, skip)
+                ok_groups, fail_groups, skip)
     logger.info("==== END JOB-3 ====")
     return fail_groups == 0
 
@@ -477,11 +478,11 @@ def main():
     sched = BlockingScheduler(timezone=TZ)
 
     sched.add_job(job1, trigger=CronTrigger(hour=21, minute=30), id="job1_daily_2130",
-                  coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
-    sched.add_job(job2, trigger=CronTrigger(hour=21, minute=35), id="job2_daily_2135",
-                  coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
-    sched.add_job(job3, trigger=CronTrigger(hour=5, minute=00), id="job3_daily_0500_cashline",
-                   coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
+                coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
+    sched.add_job(job2, trigger=CronTrigger(hour=21, minute=40), id="job2_daily_2135",
+            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
+    #sched.add_job(job3, trigger=CronTrigger(hour=9, minute=2), id="job3_daily_0500_cashline",
+    #            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
 
     # opsional test manual:
     # from datetime import timedelta
