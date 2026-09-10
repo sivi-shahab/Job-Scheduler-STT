@@ -197,14 +197,14 @@ def run_job2() -> bool:
 
 
 # ==============================================================
-# JOB 3 -- job3() dari scheduler_jobs.py, DIIMPOR langsung (bukan
+# JOB 3 -- job3() dari job3_cashline.py, DIIMPOR langsung (bukan
 # subprocess) -- perlu BASE_DIR ada di sys.path.
 # ==============================================================
 def run_job3() -> bool:
     log.info("START Job 3")
     sys.path.insert(0, str(BASE_DIR))
     try:
-        from scheduler_jobs import job3  # noqa: E402  -- import sengaja di sini, bukan di atas
+        from job3_cashline import job3  # noqa: E402  -- import sengaja di sini, bukan di atas
         result = job3()
         log.info("Job 3 SUKSES: %s", result)
         return True
