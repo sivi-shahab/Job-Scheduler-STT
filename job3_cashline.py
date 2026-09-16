@@ -205,6 +205,7 @@ def _upload_transcript_multi(pdf_paths: list) -> None:
 
 
 
+
 # def job3():
 #     """05:00 WIB -- ambil daftar cashline (App A) -> GROUP per field 'id' ->
 #     untuk tiap grup: download SEMUA PDF milik grup itu (1 request per file,
@@ -268,6 +269,7 @@ def job3():
     items = payload.get("items", []) or []
     logger.info("JOB-3: load_date=%s context=%s count=%s",
                 payload.get("load_date"), payload.get("context"), payload.get("count"))
+
     
     
     TARGET_CAMPAIGN = "CashLine NTB"
@@ -279,6 +281,7 @@ def job3():
         if campaign != TARGET_CAMPAIGN:
             skip += 1
             logger.info("JOB-3: skip (campaign=%s) tiket=%s", campaign, it.get("tiket_id"))
+
             continue
         if not str(it.get("tiket_id") or "").strip():
             skip += 1
