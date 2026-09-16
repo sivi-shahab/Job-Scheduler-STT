@@ -203,6 +203,49 @@ def _upload_transcript_multi(pdf_paths: list) -> None:
         return
 
 
+
+
+# def job3():
+#     """05:00 WIB -- ambil daftar cashline (App A) -> GROUP per field 'id' ->
+#     untuk tiap grup: download SEMUA PDF milik grup itu (1 request per file,
+#     berurutan) -> upload SEMUA file grup itu SEKALIGUS ke App B (1 request,
+#     banyak file -> num_calls otomatis benar). Grup diproses berurutan
+#     (sequential per-grup); 1 grup gagal tidak menghentikan grup lain.
+#     """
+#     logger.info("==== START JOB-3 (05:00) download+upload cashline (group by id) ====")
+#     PDF_WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+#     try:
+#         resp = requests.get(RECORDING_API_URL, timeout=HTTP_TIMEOUT)
+#         resp.raise_for_status()
+#         payload = resp.json()
+#     except Exception as e:
+#         logger.error("JOB-3: gagal ambil daftar dari %s: %s", RECORDING_API_URL, e)
+#         logger.info("==== END JOB-3 ====")
+#         return False
+
+#     items = payload.get("items", []) or []
+#     logger.info("JOB-3: load_date=%s context=%s count=%s",
+#                 payload.get("load_date"), payload.get("context"), payload.get("count"))
+
+#     # Saring context != cashline & tiket_id kosong SEBELUM grouping (item
+#     # yang tersaring tidak ikut grup manapun).
+#     filtered = []
+#     skip = 0
+#     for it in items:
+#         context = str(it.get("context") or "").strip().lower()
+#         if context != "cashline":
+#             skip += 1
+#             logger.info("JOB-3: skip (context=%s) tiket=%s", context, it.get("tiket_id"))
+#             continue
+#         if not str(it.get("tiket_id") or "").strip():
+#             skip += 1
+#             continue
+#         filtered.append(it)
+
+#     groups = _group_items_by_id(filtered)
+#     logger.info("JOB-3: %d item cashline valid -> %d grup id", len(filtered), len(groups))
+
 def job3():
     """05:00 WIB -- ambil daftar cashline (App A) -> GROUP per field 'id' ->
     untuk tiap grup: download SEMUA PDF milik grup itu (1 request per file,
@@ -225,16 +268,17 @@ def job3():
     items = payload.get("items", []) or []
     logger.info("JOB-3: load_date=%s context=%s count=%s",
                 payload.get("load_date"), payload.get("context"), payload.get("count"))
+    
+    
+    TARGET_CAMPAIGN = "CashLine NTB"
 
-    # Saring context != cashline & tiket_id kosong SEBELUM grouping (item
-    # yang tersaring tidak ikut grup manapun).
     filtered = []
     skip = 0
     for it in items:
-        context = str(it.get("context") or "").strip().lower()
-        if context != "cashline":
+        campaign = str(it.get("campaign") or "").strip()
+        if campaign != TARGET_CAMPAIGN:
             skip += 1
-            logger.info("JOB-3: skip (context=%s) tiket=%s", context, it.get("tiket_id"))
+            logger.info("JOB-3: skip (campaign=%s) tiket=%s", campaign, it.get("tiket_id"))
             continue
         if not str(it.get("tiket_id") or "").strip():
             skip += 1
@@ -242,8 +286,10 @@ def job3():
         filtered.append(it)
 
     groups = _group_items_by_id(filtered)
-    logger.info("JOB-3: %d item cashline valid -> %d grup id", len(filtered), len(groups))
+    logger.info("JOB-3: %d item '%s' valid -> %d grup id",
+                len(filtered), TARGET_CAMPAIGN, len(groups))
 
+                
     # [NEW] Warming cache PROAKTIF -- PARALEL (ThreadPoolExecutor), SEBELUM
     # download+upload, supaya evaluasi LLM nanti (Celery process_transcript)
     # langsung dapat cache-hit dari Postgres/Redis, bukan fallback lambat ke
