@@ -43,6 +43,7 @@ TABLE_RECORDING  = '"MANAF_ecentrix_recording"'
 TABLE_CAMPAIGN   = '"tms_campaign"'
 
 
+
 INSERT_SQL = f"""
 WITH base AS (
     SELECT
@@ -150,6 +151,21 @@ FROM joined j
 WHERE j.file_path IS NOT NULL
 ON CONFLICT (tiket_id, file_path) DO NOTHING;
 """
+
+
+
+def build_date_clause(date_from: Optional[date], date_to: Optional[date]) -> str:
+    """Builds the WHERE clause for date filtering."""
+    # Note: We use the normalized date column (COALESCE...) for filtering
+    normalized_date_col = "COALESCE(h.created_time::date, to_date(h.mis_date,'YYYYMMDD'))"
+    
+    if date_from and date_to:
+        return f"AND {normalized_date_col} BETWEEN :date_from AND :date_to"
+    if date_from:
+        return f"AND {normalized_date_col} >= :date_from"
+    if date_to:
+        return f"AND {normalized_date_col} <= :date_to"
+    return ""
 
 def main(source_api: str) -> None:
     """Menjalankan satu siklus ETL harian dalam satu transaksi (commit/rollback otomatis)."""
