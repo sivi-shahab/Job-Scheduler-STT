@@ -154,7 +154,6 @@ ON CONFLICT (tiket_id, file_path) DO NOTHING;
 
 
 
-
 def main(source_api: str) -> None:
     """Menjalankan satu siklus ETL harian dalam satu transaksi (commit/rollback otomatis)."""
     settings = Settings()
