@@ -1,5 +1,9 @@
 patch_job3_cache_warming.py
 scheduler_jobs_09072026.py
 scheduler_jobs_15072026.py
+process_recording_22092026.py
+job5_collection.py
+scheduler_jobs_with_collection.py
+process_recording_collection.py
 sudo
 __pycache__
