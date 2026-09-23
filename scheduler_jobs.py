@@ -322,16 +322,17 @@ def job3():
     items = payload.get("items", []) or []
     logger.info("JOB-3: load_date=%s context=%s count=%s",
                 payload.get("load_date"), payload.get("context"), payload.get("count"))
+    
+    
+    TARGET_CAMPAIGN = "CashLine NTB"
 
-    # Saring context != cashline & tiket_id kosong SEBELUM grouping (item
-    # yang tersaring tidak ikut grup manapun).
     filtered = []
     skip = 0
     for it in items:
-        context = str(it.get("context") or "").strip().lower()
-        if context != "cashline":
+        campaign = str(it.get("campaign") or "").strip()
+        if campaign != TARGET_CAMPAIGN:
             skip += 1
-            logger.info("JOB-3: skip (context=%s) tiket=%s", context, it.get("tiket_id"))
+            logger.info("JOB-3: skip (campaign=%s) tiket=%s", campaign, it.get("tiket_id"))
             continue
         if not str(it.get("tiket_id") or "").strip():
             skip += 1
@@ -339,7 +340,8 @@ def job3():
         filtered.append(it)
 
     groups = _group_items_by_id(filtered)
-    logger.info("JOB-3: %d item cashline valid -> %d grup id", len(filtered), len(groups))
+    logger.info("JOB-3: %d item '%s' valid -> %d grup id",
+                len(filtered), TARGET_CAMPAIGN, len(groups))
 
     # [NEW] Warming cache PROAKTIF -- PARALEL (ThreadPoolExecutor), SEBELUM
     # download+upload, supaya evaluasi LLM nanti (Celery process_transcript)
@@ -435,10 +437,10 @@ def job1():
 def job2():
     now = datetime.now(TZ)
     logger.info("==== START JOB-2 (21:35) ====")
-    if not _is_job1_succeeded_today(now):
-        logger.warning("SKIP JOB-2: Job-1 belum sukses hari ini. (aturan sequential)")
-        logger.info("==== END JOB-2 ====")
-        return False
+    #if not _is_job1_succeeded_today(now):
+    #    logger.warning("SKIP JOB-2: Job-1 belum sukses hari ini. (aturan sequential)")
+    #    logger.info("==== END JOB-2 ====")
+    #    return False
     attempts = 0
     while attempts <= RETRIES:
         rc = _run_bash(JOB2_CMD)
@@ -476,13 +478,12 @@ def main():
 
     logger.info("Starting APScheduler (timezone Asia/Jakarta) ...")
     sched = BlockingScheduler(timezone=TZ)
-
-    sched.add_job(job1, trigger=CronTrigger(hour=21, minute=30), id="job1_daily_2130",
-                coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
-    sched.add_job(job2, trigger=CronTrigger(hour=21, minute=40), id="job2_daily_2135",
-            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
-    #sched.add_job(job3, trigger=CronTrigger(hour=9, minute=2), id="job3_daily_0500_cashline",
+    #sched.add_job(job1, trigger=CronTrigger(hour=16, minute=30), id="job1_daily_2130",
     #            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
+    sched.add_job(job2, trigger=CronTrigger(hour=10, minute=53), id="job2_daily_2135",
+            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
+    sched.add_job(job3, trigger=CronTrigger(hour=11, minute=28), id="job3_daily_0500_cashline",
+                coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
 
     # opsional test manual:
     # from datetime import timedelta
