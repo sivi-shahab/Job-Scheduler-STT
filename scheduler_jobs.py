@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# 
+#
 """
-APScheduler:
-- 21:30 WIB: Job 1 (conda env /data/api_insert_table)  -> isi recording_tms_api
-- 21:35 WIB: Job 2 (conda env process_recordings)       -> proses recordings (set processed_at)
-- 05:00 WIB: Job 3 (HTTP) -> ambil daftar cashline (App A :8000) -> download PDF
+APScheduler — tiap job punya jadwal SENDIRI (env JOBn_TIMES / JOBn_DAYS):
+- Job 1 (conda env /data/api_insert_table)  -> isi recording_tms_api
+- Job 2 (conda env process_recordings)       -> proses recordings (set processed_at)
+- Job 3 (HTTP) -> ambil daftar cashline (App A :8002) -> download PDF
             (:8010 /api/downloads, streaming) -> upload_transcript (App B :4000).
-            HANYA context=cashline. Group by id, download semua file per grup,
+            Group by id, download semua file per grup,
             upload semua file grup itu SEKALIGUS (1 request, banyak file).
-Aturan: Job 2 hanya dieksekusi bila Job 1 sukses di hari yang sama.
+JOB_SERIAL=true (default): job tidak pernah jalan bersamaan. Kalau Job 1 masih
+jalan saat jadwal Job 2 tiba, Job 2 MENUNGGU sampai Job 1 selesai.
 
 Butuh: library `requests` di venv scheduler.
 """
@@ -18,6 +19,7 @@ import sys
 import signal
 import logging
 import subprocess
+import threading
 from datetime import datetime, date
 from pathlib import Path
 
@@ -34,6 +36,25 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from logging.handlers import RotatingFileHandler
 
+
+def _load_env_file(path: Path):
+    """Baca KEY=VALUE dari .env ke os.environ (env yang sudah ada tidak ditimpa)."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        os.environ.setdefault(key, val)
+
+
+_load_env_file(Path(__file__).resolve().parent / ".env")
+
 # ====== Konfigurasi Utama ======
 LOG_DIR = Path("/home/sys-adm/logs")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -41,6 +62,16 @@ LOG_FILE = LOG_DIR / "aps_jobs.log"
 
 STATE_FILE = Path("/home/sys-adm/.job1_success_date")   # penanda sukses Job-1 per hari
 LOCK_FILE = Path("/tmp/aps_jobs.lock")                   # anti double-run
+
+# Jadwal per job (WIB). TIMES: daftar HH:MM dipisah koma (kosong = job nonaktif).
+# DAYS (format APScheduler): "*" = tiap hari, "mon-fri", "mon-sat", "mon,wed,fri"
+JOB_SCHEDULES = {
+    "job1": (os.getenv("JOB1_TIMES", "07:00,11:00,13:00,15:00,16:00"), os.getenv("JOB1_DAYS", "*")),
+    "job2": (os.getenv("JOB2_TIMES", "07:05,11:05,13:05,15:05,16:05"), os.getenv("JOB2_DAYS", "*")),
+    "job3": (os.getenv("JOB3_TIMES", "07:45,11:45,13:45,15:45,16:45"), os.getenv("JOB3_DAYS", "*")),
+}
+# true = job antre (tidak pernah jalan bersamaan); false = boleh paralel
+JOB_SERIAL = os.getenv("JOB_SERIAL", "true").strip().lower() in ("1", "true", "yes")
 
 # Command Job-1
 JOB1_CMD = (
@@ -301,13 +332,13 @@ def _upload_transcript_multi(pdf_paths: list) -> None:
 
 
 def job3():
-    """05:00 WIB -- ambil daftar cashline (App A) -> GROUP per field 'id' ->
+    """Ambil daftar cashline (App A) -> GROUP per field 'id' ->
     untuk tiap grup: download SEMUA PDF milik grup itu (1 request per file,
     berurutan) -> upload SEMUA file grup itu SEKALIGUS ke App B (1 request,
     banyak file -> num_calls otomatis benar). Grup diproses berurutan
     (sequential per-grup); 1 grup gagal tidak menghentikan grup lain.
     """
-    logger.info("==== START JOB-3 (05:00) download+upload cashline (group by id) ====")
+    logger.info("==== START JOB-3 download+upload cashline (group by id) ====")
     PDF_WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -322,15 +353,22 @@ def job3():
     items = payload.get("items", []) or []
     logger.info("JOB-3: load_date=%s context=%s count=%s",
                 payload.get("load_date"), payload.get("context"), payload.get("count"))
-    
-    
-    TARGET_CAMPAIGN = "CashLine NTB"
+
+
+    # 13 Okt 2026: CashLine Non Bank (context CLENB) ikut — sebelumnya hanya NTB,
+    # sehingga tiket CLENB di-skip dan tidak pernah masuk Results App B.
+    TARGET_CAMPAIGNS = {
+        c.strip() for c in os.getenv(
+            "JOB3_TARGET_CAMPAIGNS", "CashLine NTB,CashLine Non Bank"
+        ).split(",") if c.strip()
+    }
+    TARGET_CAMPAIGN = ", ".join(sorted(TARGET_CAMPAIGNS))  # untuk log
 
     filtered = []
     skip = 0
     for it in items:
         campaign = str(it.get("campaign") or "").strip()
-        if campaign != TARGET_CAMPAIGN:
+        if campaign not in TARGET_CAMPAIGNS:
             skip += 1
             logger.info("JOB-3: skip (campaign=%s) tiket=%s", campaign, it.get("tiket_id"))
             continue
@@ -349,15 +387,9 @@ def job3():
     # DWH. Key "_no_id_..." (fallback item tanpa field "id" asli) DILEWATI --
     # bukan id sungguhan, tidak ada gunanya di-warm.
     #
-    # Paralel (bukan sekuensial) supaya total durasi Job 3 TIDAK linear
-    # terhadap jumlah id -- kalau ada 100 id, sekuensial bisa makan puluhan
-    # detik cuma untuk warming; paralel (maks 10 sekaligus) jauh lebih cepat.
-    # max_workers dibatasi (bukan tak terbatas) supaya tidak membanjiri App A
-    # (lightweight_server, port 8002) dengan ratusan koneksi bersamaan.
-    #
-    # _warm_cashline_cache() SUDAH membungkus semua exception internal
-    # (try/except sendiri) -- tidak pernah raise ke caller, jadi
-    # future.result() di bawah aman dipanggil tanpa try/except tambahan.
+    # max_workers dibatasi supaya tidak membanjiri App A (port 8002).
+    # _warm_cashline_cache() SUDAH membungkus semua exception internal,
+    # jadi future.result() aman dipanggil tanpa try/except tambahan.
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     warm_ids = [k for k in groups.keys() if not k.startswith("_no_id_")]
@@ -412,7 +444,7 @@ def job3():
 # ====== Jobs ======
 def job1():
     now = datetime.now(TZ)
-    logger.info("==== START JOB-1 (21:30) ====")
+    logger.info("==== START JOB-1 ====")
     attempts = 0
     while attempts <= RETRIES:
         rc = _run_bash(JOB1_CMD)
@@ -436,7 +468,7 @@ def job1():
 
 def job2():
     now = datetime.now(TZ)
-    logger.info("==== START JOB-2 (21:35) ====")
+    logger.info("==== START JOB-2 ====")
     #if not _is_job1_succeeded_today(now):
     #    logger.warning("SKIP JOB-2: Job-1 belum sukses hari ini. (aturan sequential)")
     #    logger.info("==== END JOB-2 ====")
@@ -461,6 +493,59 @@ def job2():
     return False
 
 
+_JOB_RUN_LOCK = threading.Lock()  # dipakai bila JOB_SERIAL=true
+
+
+def _wrap_job(name: str, fn):
+    """Bungkus job: antre di lock bersama (JOB_SERIAL) + tangkap exception
+    tak terduga supaya scheduler tetap hidup."""
+    def _runner():
+        if JOB_SERIAL and not _JOB_RUN_LOCK.acquire(blocking=False):
+            logger.info("%s: job lain masih jalan -- MENUNGGU giliran ...", name.upper())
+            _JOB_RUN_LOCK.acquire()
+        try:
+            return fn()
+        except Exception:
+            logger.exception("%s: exception tak terduga", name.upper())
+            return False
+        finally:
+            if JOB_SERIAL:
+                _JOB_RUN_LOCK.release()
+    _runner.__name__ = name
+    return _runner
+
+
+def _build_trigger(name: str, times: str, days: str):
+    """"07:00,11:30" -> OrTrigger (1 CronTrigger per slot). Kosong -> (None, [])."""
+    from apscheduler.triggers.combining import OrTrigger
+
+    env = name.upper()
+    triggers, slots = [], []
+    for raw in times.split(","):
+        t = raw.strip()
+        if not t:
+            continue
+        try:
+            hh, mm = (int(x) for x in t.split(":"))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError
+        except ValueError:
+            raise SystemExit(f"{env}_TIMES tidak valid: '{t}' (format HH:MM, mis. 07:30)")
+        slots.append(f"{hh:02d}:{mm:02d}")
+        try:
+            triggers.append(CronTrigger(day_of_week=days, hour=hh, minute=mm, timezone=TZ))
+        except ValueError as e:
+            raise SystemExit(f"{env}_DAYS tidak valid: '{days}' ({e})")
+    if not triggers:
+        return None, []
+    return OrTrigger(triggers), sorted(set(slots))
+
+
+def run_all_once():
+    """Untuk test manual: Job 1 -> 2 -> 3 berurutan, sekali jalan."""
+    return [_wrap_job(n, f)() for n, f in (("job1", job1), ("job2", job2), ("job3", job3))]
+
+
 def main():
     try:
         _acquire_lock()
@@ -476,18 +561,37 @@ def main():
     signal.signal(signal.SIGINT, _graceful_shutdown)
     signal.signal(signal.SIGTERM, _graceful_shutdown)
 
-    logger.info("Starting APScheduler (timezone Asia/Jakarta) ...")
+    funcs = {"job1": job1, "job2": job2, "job3": job3}
     sched = BlockingScheduler(timezone=TZ)
-    #sched.add_job(job1, trigger=CronTrigger(hour=16, minute=30), id="job1_daily_2130",
-    #            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
-    sched.add_job(job2, trigger=CronTrigger(hour=10, minute=53), id="job2_daily_2135",
-            coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
-    sched.add_job(job3, trigger=CronTrigger(hour=11, minute=28), id="job3_daily_0500_cashline",
-                coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE, max_instances=1, replace_existing=True)
+    logger.info("Starting APScheduler (Asia/Jakarta) — JOB_SERIAL=%s", JOB_SERIAL)
+    active = 0
+    try:
+        for name, (times, days) in JOB_SCHEDULES.items():
+            trigger, slots = _build_trigger(name, times, days)
+            if trigger is None:
+                logger.info("  %s: NONAKTIF (%s_TIMES kosong)", name.upper(), name.upper())
+                continue
+            # max_instances=1: job yang sama tidak dobel; kalau run sebelumnya
+            # belum selesai saat slot berikutnya tiba, slot itu di-skip.
+            sched.add_job(
+                _wrap_job(name, funcs[name]), trigger=trigger, id=name,
+                coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE,
+                max_instances=1, replace_existing=True,
+            )
+            active += 1
+            logger.info("  %s: %s, hari=%s", name.upper(), ", ".join(slots), days)
+    except SystemExit as e:
+        logger.error(str(e))
+        _release_lock()
+        sys.exit(1)
+    if not active:
+        logger.error("Semua JOBn_TIMES kosong -- tidak ada job dijadwalkan.")
+        _release_lock()
+        sys.exit(1)
 
-    # opsional test manual:
+    # opsional test manual (semua job sekali, berurutan):
     # from datetime import timedelta
-    # sched.add_job(job3, next_run_time=datetime.now(TZ) + timedelta(seconds=5))
+    # sched.add_job(run_all_once, next_run_time=datetime.now(TZ) + timedelta(seconds=5))
 
     try:
         sched.start()
