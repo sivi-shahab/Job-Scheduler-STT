@@ -108,6 +108,9 @@ DOWNLOAD_API_KEY  = os.getenv("DOWNLOAD_API_KEY", "zTkQMeKmvq9D59z0NhWczv9o9KrPS
 # Upload transcript App B (:4000).
 UPLOAD_API_URL    = os.getenv("UPLOAD_API_URL", "http://localhost:4000/upload_transcript")
 UPLOAD_CAMPAIGN   = os.getenv("UPLOAD_CAMPAIGN", "Cashline")
+# Daftar transkrip App B — dipakai JOB-3 untuk melewati grup yang PDF-nya sudah
+# pernah diupload (lihat _already_uploaded_files()).
+LIST_TRANSCRIPTS_URL = os.getenv("LIST_TRANSCRIPTS_URL", "http://localhost:4000/list_transcripts")
 # Folder kerja PDF.
 PDF_WORK_DIR      = Path(os.getenv("PDF_WORK_DIR", "/home/sys-adm/tms_pdf"))
 HTTP_TIMEOUT      = int(os.getenv("HTTP_TIMEOUT", "60"))
@@ -288,6 +291,38 @@ def _group_items_by_id(items: list) -> dict:
     return groups
 
 
+def _already_uploaded_files(group_key: str):
+    """Nama file PDF milik ``group_key`` yang SUDAH ada di App B (status apa pun
+    selain ``failed``), atau ``None`` bila App B tidak bisa ditanya.
+
+    16 Okt 2026: sejak JOB-3 jalan beberapa kali sehari (JOB3_TIMES), daftar App A
+    yang sama terambil berulang dan tiap run mengupload ulang SEMUA grup — satu PDF
+    bisa jadi 8 baris Result (clone ``reuse``), menggelembungkan Statistics.
+    ``failed`` sengaja tidak dihitung supaya run berikutnya mencoba lagi.
+    """
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                LIST_TRANSCRIPTS_URL, headers=_appb_auth_headers(),
+                params={"ticket_id": group_key, "limit": 100}, timeout=HTTP_TIMEOUT,
+            )
+        except Exception as e:
+            logger.warning("JOB-3: cek duplikat id=%s GAGAL: %s", group_key, e)
+            return None
+        if r.status_code == 401 and attempt == 0:
+            _appb_login(force=True)
+            continue
+        if r.status_code >= 400:
+            logger.warning("JOB-3: cek duplikat id=%s HTTP %s", group_key, r.status_code)
+            return None
+        return {
+            str(i.get("filename") or "")
+            for i in (r.json().get("items") or [])
+            if str(i.get("status") or "") != "failed"
+        }
+    return None
+
+
 def _upload_transcript_multi(pdf_paths: list) -> None:
     """Kirim BEBERAPA PDF sekaligus ke /upload_transcript App B (1 request
     HTTP, banyak file di field 'files' yang sama) -- backend otomatis set
@@ -404,8 +439,19 @@ def job3():
     logger.info("JOB-3: warming cache selesai untuk %d id (paralel, max_workers=%d)",
                 warm_count, WARM_MAX_WORKERS)
 
-    ok_groups, fail_groups = 0, 0
+    ok_groups, fail_groups, dup_groups = 0, 0, 0
     for group_key, group_items in groups.items():
+        # Lewati grup yang SEMUA PDF-nya sudah ada di App B. Nama file upload =
+        # "{tiket_id}.pdf" (_download_pdf). App B tak terjangkau -> tetap upload
+        # (perilaku lama) supaya tiket baru tidak tertahan.
+        if not group_key.startswith("_no_id_"):
+            existing = _already_uploaded_files(group_key)
+            wanted = {f"{str(it.get('tiket_id') or '').strip()}.pdf" for it in group_items}
+            if existing is not None and wanted <= existing:
+                dup_groups += 1
+                logger.info("JOB-3: skip id=%s (sudah diupload, %d file)", group_key, len(wanted))
+                continue
+
         downloaded = []
         for it in group_items:
             tiket_id = str(it.get("tiket_id") or "").strip()
@@ -435,8 +481,8 @@ def job3():
             logger.error("JOB-3: GAGAL upload grup id=%s (%d file terkumpul): %s",
                         group_key, len(downloaded), e)
 
-    logger.info("JOB-3: selesai ok_groups=%s fail_groups=%s skip_item=%s",
-                ok_groups, fail_groups, skip)
+    logger.info("JOB-3: selesai ok_groups=%s fail_groups=%s dup_groups=%s skip_item=%s",
+                ok_groups, fail_groups, dup_groups, skip)
     logger.info("==== END JOB-3 ====")
     return fail_groups == 0
 
