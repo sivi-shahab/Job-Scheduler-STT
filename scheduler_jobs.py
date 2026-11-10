@@ -83,7 +83,7 @@ JOB1_CMD = (
 JOB2_CMD = (
     "cd /home/sys-adm && "
     "/home/sys-adm/miniconda3/bin/conda run -n process_recordings "
-    "--no-capture-output python /home/sys-adm/process_recordings.py"
+    "--no-capture-output python /home/sys-adm/process_recording.py"
 )
 
 # Retry command jobs
@@ -108,6 +108,19 @@ DOWNLOAD_API_KEY  = os.getenv("DOWNLOAD_API_KEY", "zTkQMeKmvq9D59z0NhWczv9o9KrPS
 # Upload transcript App B (:4000).
 UPLOAD_API_URL    = os.getenv("UPLOAD_API_URL", "http://localhost:4000/upload_transcript")
 UPLOAD_CAMPAIGN   = os.getenv("UPLOAD_CAMPAIGN", "Cashline")
+# 6 Nov 2026: campaign New To Bank Eksternal (TMS context NTB002) ikut Job-3.
+# Data acuannya beda dari Cashline (App A /campaign/new-to-bank-eksternal/{id})
+# dan di App B harus masuk campaign "New To Bank Eksternal" (lihat
+# telemarketing-qc-api core/compliance/campaign_kind.py DEFAULT_NTB_CAMPAIGNS),
+# bukan "Cashline". Pencocokan nama tidak peka huruf besar/kecil & spasi tepi.
+NTB_CAMPAIGNS = {
+    c.strip().casefold() for c in os.getenv("JOB3_NTB_CAMPAIGNS", "New To Bank Eksternal").split(",")
+    if c.strip()
+}
+NTB_UPLOAD_CAMPAIGN = os.getenv("NTB_UPLOAD_CAMPAIGN", "New To Bank Eksternal")
+NTB_EKSTERNAL_API_BASE = os.getenv(
+    "NTB_EKSTERNAL_API_BASE", "http://localhost:8002/campaign/new-to-bank-eksternal"
+)
 # Daftar transkrip App B — dipakai JOB-3 untuk melewati grup yang PDF-nya sudah
 # pernah diupload (lihat _already_uploaded_files()).
 LIST_TRANSCRIPTS_URL = os.getenv("LIST_TRANSCRIPTS_URL", "http://localhost:4000/list_transcripts")
@@ -244,7 +257,14 @@ def _download_pdf(tiket_id: str) -> Path:
     return out
 
 
-def _warm_cashline_cache(result_id: str) -> None:
+def _is_ntb_group(group_items: list) -> bool:
+    """True bila grup ini campaign NTB (dilihat dari item pertama; 1 id = 1 campaign)."""
+    if not group_items:
+        return False
+    return str(group_items[0].get("campaign") or "").strip().casefold() in NTB_CAMPAIGNS
+
+
+def _warm_cashline_cache(result_id: str, api_base: str = None) -> None:
     """[NEW] Panggil endpoint ASLI /campaign/cashline-ntb/{result_id} secara
     PROAKTIF -- supaya cache (Postgres+Redis+MinIO, lihat services/db.py
     App A) SUDAH TERISI sebelum evaluasi LLM (Celery process_transcript)
@@ -255,7 +275,7 @@ def _warm_cashline_cache(result_id: str) -> None:
     lanjut ke id berikutnya. 404 dianggap WAJAR (id itu memang tidak ada
     di DWH), bukan error yang perlu dikhawatirkan.
     """
-    url = f"{CASHLINE_NTB_API_BASE}/{result_id}"
+    url = f"{api_base or CASHLINE_NTB_API_BASE}/{result_id}"
     try:
         r = requests.get(url, timeout=HTTP_TIMEOUT)
         if r.status_code == 200:
@@ -323,7 +343,7 @@ def _already_uploaded_files(group_key: str):
     return None
 
 
-def _upload_transcript_multi(pdf_paths: list) -> None:
+def _upload_transcript_multi(pdf_paths: list, campaign: str = None) -> None:
     """Kirim BEBERAPA PDF sekaligus ke /upload_transcript App B (1 request
     HTTP, banyak file di field 'files' yang sama) -- backend otomatis set
     num_calls = jumlah file yang dikirim BERSAMAAN, sehingga 1 ID dengan 3
@@ -345,7 +365,7 @@ def _upload_transcript_multi(pdf_paths: list) -> None:
                 ("files", (p.name, fh, "application/pdf"))
                 for p, fh in zip(pdf_paths, open_files)
             ]
-            data = {"campaign": UPLOAD_CAMPAIGN, "reuse": "true"}
+            data = {"campaign": campaign or UPLOAD_CAMPAIGN, "reuse": "true"}
             r = requests.post(
                 UPLOAD_API_URL, headers=headers, files=files_payload, data=data,
                 timeout=HTTP_TIMEOUT,
@@ -360,8 +380,9 @@ def _upload_transcript_multi(pdf_paths: list) -> None:
         if r.status_code >= 400:
             raise RuntimeError(f"upload_transcript HTTP {r.status_code}: {r.text[:200]}")
         logger.info(
-            "JOB-3: upload OK (%d file: %s) -> %s",
-            len(pdf_paths), ", ".join(p.name for p in pdf_paths), r.text[:200],
+            "JOB-3: upload OK campaign=%s (%d file: %s) -> %s",
+            campaign or UPLOAD_CAMPAIGN, len(pdf_paths), ", ".join(p.name for p in pdf_paths),
+            r.text[:200],
         )
         return
 
@@ -432,7 +453,13 @@ def job3():
     WARM_MAX_WORKERS = 4  # fix 4 worker paralel, TIDAK dinamis
     if warm_ids:
         with ThreadPoolExecutor(max_workers=WARM_MAX_WORKERS) as executor:
-            futures = [executor.submit(_warm_cashline_cache, rid) for rid in warm_ids]
+            futures = [
+                executor.submit(
+                    _warm_cashline_cache, rid,
+                    NTB_EKSTERNAL_API_BASE if _is_ntb_group(groups[rid]) else CASHLINE_NTB_API_BASE,
+                )
+                for rid in warm_ids
+            ]
             for future in as_completed(futures):
                 future.result()
                 warm_count += 1
@@ -442,12 +469,20 @@ def job3():
     ok_groups, fail_groups, dup_groups = 0, 0, 0
     for group_key, group_items in groups.items():
         # Lewati grup yang SEMUA PDF-nya sudah ada di App B. Nama file upload =
-        # "{tiket_id}.pdf" (_download_pdf). App B tak terjangkau -> tetap upload
-        # (perilaku lama) supaya tiket baru tidak tertahan.
+        # "{tiket_id}.pdf" (_download_pdf).
+        # 28 Okt 2026: App B tak terjangkau -> grup DITUNDA ke run berikutnya
+        # (dulu tetap diupload). Saat App B lambat, cek duplikat timeout padahal
+        # PDF sudah ada -> Result dobel (010835Ks15 = 3 baris, 27 Okt). Tiket
+        # tetap ada di daftar App A (H-1/H-0), jadi run berikutnya mencoba lagi.
         if not group_key.startswith("_no_id_"):
             existing = _already_uploaded_files(group_key)
             wanted = {f"{str(it.get('tiket_id') or '').strip()}.pdf" for it in group_items}
-            if existing is not None and wanted <= existing:
+            if existing is None:
+                fail_groups += 1
+                logger.warning("JOB-3: TUNDA id=%s (cek duplikat App B gagal, dicoba run berikutnya)",
+                               group_key)
+                continue
+            if wanted <= existing:
                 dup_groups += 1
                 logger.info("JOB-3: skip id=%s (sudah diupload, %d file)", group_key, len(wanted))
                 continue
@@ -468,14 +503,23 @@ def job3():
                         group_key, len(group_items))
             continue
 
+        # 28 Okt 2026: jangan upload sebagian. Upload sebagian = 1 Result tak
+        # lengkap, lalu run berikutnya (set file belum lengkap di App B) upload
+        # ulang SEMUA file -> 2 Result untuk id yang sama. Tunggu semua PDF ada.
+        if len(downloaded) < len(group_items):
+            fail_groups += 1
+            logger.warning(
+                "JOB-3: TUNDA id=%s (%d/%d file berhasil di-download, dicoba run berikutnya)",
+                group_key, len(downloaded), len(group_items),
+            )
+            continue
+
         try:
-            _upload_transcript_multi(downloaded)
+            _upload_transcript_multi(
+                downloaded,
+                NTB_UPLOAD_CAMPAIGN if _is_ntb_group(group_items) else UPLOAD_CAMPAIGN,
+            )
             ok_groups += 1
-            if len(downloaded) < len(group_items):
-                logger.warning(
-                    "JOB-3: grup id=%s upload SEBAGIAN (%d/%d file berhasil di-download, sisanya di-skip)",
-                    group_key, len(downloaded), len(group_items),
-                )
         except Exception as e:
             fail_groups += 1
             logger.error("JOB-3: GAGAL upload grup id=%s (%d file terkumpul): %s",
