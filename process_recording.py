@@ -20,14 +20,14 @@ from psycopg2.extras import RealDictCursor
 # DB sumber mapping tiket_id ↔ file_path
 DB_DSN = os.getenv(
     "DATABASE_URL",
-    "postgresql://datamgmt:D%40t44mgmt%21123@10.155.32.17:5432/da",
+    "postgresql://datamgmt:D%40t44mgmt%21123@10.155.32.28:5432/da",
 )
 SQL_QUERY = os.getenv(
     "SQL_QUERY",
     """
     SELECT tiket_id, file_path
     FROM dashboard.recording_tms_api
-    WHERE DATE(inserted_at) = CURRENT_DATE
+    WHERE DATE(inserted_at) = CURRENT_DATE 
     AND status_data IS DISTINCT FROM 'succeeded'
     ORDER BY inserted_at DESC
     """
