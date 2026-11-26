@@ -16,62 +16,49 @@ import subprocess as sp
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-# ================== CONFIG (via ENV) ==================
+from env_config import env, env_bool, env_float, env_int
+
+# ================== CONFIG (semua dari .env) ==================
 # DB sumber mapping tiket_id ↔ file_path
-DB_DSN = os.getenv(
-    "DATABASE_URL",
-    "postgresql://datamgmt:D%40t44mgmt%21123@10.155.32.28:5432/da",
-)
-SQL_QUERY = os.getenv(
-    "SQL_QUERY",
-    """
-    SELECT tiket_id, file_path
-    FROM dashboard.recording_tms_api
-    WHERE DATE(inserted_at) = CURRENT_DATE 
-    AND status_data IS DISTINCT FROM 'succeeded'
-    ORDER BY inserted_at DESC
-    """
-)
-ROW_LIMIT = int(os.getenv("ROW_LIMIT", "0"))  # 0 = no limit
+DB_DSN = env("DATABASE_URL")
+SQL_QUERY = env("SQL_QUERY")
+ROW_LIMIT = env_int("ROW_LIMIT")  # 0 = no limit
 
-# SCP dari server 10.155.32.15 (aktif jika file lokal belum ada)
-REMOTE_HOST = os.getenv("REMOTE_HOST", "10.155.32.15")
-REMOTE_USER = os.getenv("REMOTE_USER", "root")
-SSH_KEY_ENV = os.getenv("SSH_KEY", os.path.expanduser("~/tlmt_sshkey"))
-SSH_KEY_PATH = pathlib.Path(SSH_KEY_ENV).expanduser().resolve()
-USE_SCP = int(os.getenv("USE_SCP", "1"))          # 1=aktif
-SCP_RETRIES = int(os.getenv("SCP_RETRIES", "2"))  # total percobaan = SCP_RETRIES+1
-
-BASE_DATA = Path(os.getenv("BASE_DATA", "/data")).resolve()
+# SCP dari server rekaman (aktif jika file lokal belum ada)
+REMOTE_HOST = env("REMOTE_HOST")
+REMOTE_USER = env("REMOTE_USER")
+SSH_KEY_PATH = pathlib.Path(env("SSH_KEY")).expanduser().resolve()
+USE_SCP = env_bool("USE_SCP")
+SCP_RETRIES = env_int("SCP_RETRIES")  # total percobaan = SCP_RETRIES+1
 
 # Direktori lokal
-TMP_GSM_DIR = Path(os.getenv("TMP_GSM_DIR", str(BASE_DATA / "recording_gsm"))).expanduser().resolve()
-OUT_WAV_DIR = Path(os.getenv("OUT_WAV_DIR", str(BASE_DATA / "recording"))).expanduser().resolve()
+TMP_GSM_DIR = Path(env("TMP_GSM_DIR")).expanduser().resolve()
+OUT_WAV_DIR = Path(env("OUT_WAV_DIR")).expanduser().resolve()
 
 # ffmpeg (format cocok Whisper/STT)
-WAV_SR = int(os.getenv("WAV_SR", "16000"))
-WAV_AC = int(os.getenv("WAV_AC", "1"))
-FFMPEG_RETRIES = int(os.getenv("FFMPEG_RETRIES", "1"))
+WAV_SR = env_int("WAV_SR")
+WAV_AC = env_int("WAV_AC")
+FFMPEG_RETRIES = env_int("FFMPEG_RETRIES")
 
 # Hapus .gsm setelah sukses (biar recording_gsm kosong)
-DELETE_GSM_AFTER_SUCCESS = int(os.getenv("DELETE_GSM_AFTER_SUCCESS", "1"))  # 1=hapus
+DELETE_GSM_AFTER_SUCCESS = env_bool("DELETE_GSM_AFTER_SUCCESS")
 
 # Validasi integritas audio: durasi minimum (detik) supaya file 0/near-empty
 # tidak lolos ditandai 'succeeded'. Butuh ffprobe (satu paket dengan ffmpeg).
-MIN_AUDIO_DURATION_SEC = float(os.getenv("MIN_AUDIO_DURATION_SEC", "0.5"))
+MIN_AUDIO_DURATION_SEC = env_float("MIN_AUDIO_DURATION_SEC")
 
 # --- Identitas run, supaya log dari VM & dari Kube bisa dibedakan/di-grep bareng ---
 RUN_ID = os.getenv("RUN_ID") or uuid.uuid4().hex[:8]
 HOST_ID = os.getenv("POD_NAME") or os.getenv("HOSTNAME") or socket.gethostname()
 # KUBERNETES_SERVICE_HOST otomatis ada di semua pod k8s — deteksi environment tanpa perlu env var manual
-RUN_ENV = "kube" if os.getenv("KUBERNETES_SERVICE_HOST") else os.getenv("RUN_ENV", "vm")
+RUN_ENV = "kube" if os.getenv("KUBERNETES_SERVICE_HOST") else env("RUN_ENV")
 
-# --- Logging: SELALU ke stdout, DAN (default on) ke file di BASE_DATA/logs ---
+# --- Logging: SELALU ke stdout, DAN (bila LOG_TO_FILE=1) ke file di JOB2_LOG_DIR ---
 # File log dipakai supaya bisa dibaca sama persis dari VM (tail langsung) maupun dari
-# Kube (kubectl exec, atau kalau BASE_DATA adalah shared mount, langsung dari VM juga),
+# Kube (kubectl exec, atau kalau JOB2_LOG_DIR ada di shared mount, langsung dari VM juga),
 # terlepas dari apakah wrapper/orchestrator job meng-capture stdout dengan benar atau tidak.
-LOG_DIR = Path(os.getenv("LOG_DIR", str(BASE_DATA / "logs" / "rec_convert_flow"))).expanduser().resolve()
-LOG_TO_FILE = int(os.getenv("LOG_TO_FILE", "1"))
+LOG_DIR = Path(env("JOB2_LOG_DIR")).expanduser().resolve()
+LOG_TO_FILE = env_bool("LOG_TO_FILE")
 # ======================================================
 
 
