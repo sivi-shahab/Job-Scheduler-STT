@@ -56,11 +56,11 @@ def _load_env_file(path: Path):
 _load_env_file(Path(__file__).resolve().parent / ".env")
 
 # ====== Konfigurasi Utama ======
-LOG_DIR = Path("/home/sys-adm/logs")
+LOG_DIR = Path(os.getenv("LOG_DIR", "/home/sys-adm/logs"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "aps_jobs.log"
 
-STATE_FILE = Path("/home/sys-adm/.job1_success_date")   # penanda sukses Job-1 per hari
+STATE_FILE = Path(os.getenv("STATE_FILE", "/home/sys-adm/.job1_success_date"))   # penanda sukses Job-1 per hari
 LOCK_FILE = Path("/tmp/aps_jobs.lock")                   # anti double-run
 
 # Jadwal per job (WIB). TIMES: daftar HH:MM dipisah koma (kosong = job nonaktif).
