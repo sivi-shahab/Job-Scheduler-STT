@@ -115,8 +115,9 @@ def run_cmd(cmd_list, check=True):
 
 
 def ensure_dirs():
-    TMP_GSM_DIR.mkdir(parents=True, exist_ok=True)
-    OUT_WAV_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (TMP_GSM_DIR, OUT_WAV_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+        log.info("Direktori siap: %s", d)
 
 
 def mask_dsn(dsn: str) -> str:
@@ -352,6 +353,7 @@ def convert_in_place_then_move(local_gsm: pathlib.Path, tiket_id: str) -> tuple[
 # ------------- Update Status DB -------------
 def mark_success(conn, tiket_id: str):
     """Update status_data='succeeded' untuk tiket_id tertentu."""
+    log.info("[tiket=%s] UPDATE status_data mulai", tiket_id)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -447,6 +449,7 @@ def main():
     log.info("Config: TMP_GSM_DIR=%s OUT_WAV_DIR=%s WAV_SR=%d WAV_AC=%d MIN_AUDIO_DURATION_SEC=%.2f",
               TMP_GSM_DIR, OUT_WAV_DIR, WAV_SR, WAV_AC, MIN_AUDIO_DURATION_SEC)
 
+    t_run = time.time()
     ensure_dirs()
 
     log.info("Connect DB: %s", mask_dsn(DB_DSN))
@@ -456,20 +459,25 @@ def main():
         log.error("Gagal konek DB: %s", e)
         end_run("FAILED")
         sys.exit(2)
+    log.info("Koneksi DB OK")
 
     q = SQL_QUERY if ROW_LIMIT == 0 else f"SELECT * FROM ({SQL_QUERY}) t LIMIT {ROW_LIMIT}"
     log.info("Query:\n%s", q.strip())
 
+    t_query = time.time()
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(q)
         rows = cur.fetchall()
 
-    log.info("Total baris diambil: %d", len(rows))
+    log.info("Total baris diambil: %d (durasi query=%.2fs)", len(rows), time.time() - t_query)
+    if not rows:
+        log.info("Tidak ada baris yang perlu diproses")
 
     stats: Counter = Counter()
-    for r in rows:
+    for row_no, r in enumerate(rows, 1):
         tiket_id = (str(r.get("tiket_id")) if r.get("tiket_id") is not None else "").strip()
         file_path = (str(r.get("file_path")) if r.get("file_path") is not None else "").strip()
+        log.info("Progress: baris %d/%d (tiket=%s)", row_no, len(rows), tiket_id)
         try:
             process_row(conn, tiket_id, file_path, stats)
         except Exception as e:
@@ -483,11 +491,13 @@ def main():
     n_ready = stats.get("converted", 0) + stats.get("skipped_valid", 0)
     n_failed = len(rows) - n_ready - stats.get("invalid_row", 0)
     log.info("Siap untuk VTT : %d / %d", n_ready, len(rows))
-    log.info("Selesai.")
+    log.info("Gagal          : %d / %d", n_failed, len(rows))
+    log.info("Selesai. Total durasi=%.1fs", time.time() - t_run)
     try:
         conn.close()
-    except Exception:
-        pass
+        log.info("Koneksi DB ditutup")
+    except Exception as e:
+        log.warning("Gagal menutup koneksi DB: %s", e)
 
     if len(rows) > 0 and n_ready == 0:
         log.error(

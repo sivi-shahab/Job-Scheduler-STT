@@ -52,11 +52,21 @@ Index (dibuat sekali; yang unique wajib)::
 """
 from datetime import date, timedelta
 import argparse
+import logging
 import sys
+import time
 
 from sqlalchemy import create_engine, text
 
 from env_config import env, env_int, env_list
+
+
+# Ditulis ke stdout; scheduler menangkapnya ke aps_jobs.log.
+logging.basicConfig(
+    stream=sys.stdout, level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [job1] %(message)s",
+)
+log = logging.getLogger("refresh_recording_tms_api")
 
 
 def _sql_literal(value: str) -> str:
@@ -178,10 +188,22 @@ def main(source_api: str, start_date: date, end_date: date, lookback_days: int) 
     if lookback_days < 0:
         raise ValueError(f"lookback_days ({lookback_days}) tidak boleh negatif")
 
+    log.info("START: source_api=%s start_date=%s end_date=%s (eksklusif) lookback_days=%d",
+             source_api, start_date, end_date, lookback_days)
+    log.info("Tabel: time_frame=%s recording=%s campaign=%s",
+             TABLE_TIME_FRAME, TABLE_RECORDING, TABLE_CAMPAIGN)
+    log.info("Aturan: durasi > %d dtk, grup agent=%s, campaign dikecualikan=%s",
+             MIN_DURATION_SEC, AGENT_GROUP, ", ".join(EXCLUDED_CAMPAIGNS))
+
+    t_start = time.monotonic()
+    log.info("Membuat engine database")
     engine = create_engine(env("DATABASE_URL"), pool_pre_ping=True, future=True)
 
     try:
+        log.info("Membuka koneksi & transaksi")
         with engine.begin() as conn:
+            log.info("Koneksi OK, menjalankan INSERT ETL")
+            t_query = time.monotonic()
             result = conn.execute(text(INSERT_SQL), {
                 "start_date":    start_date,
                 "end_date":      end_date,
@@ -189,12 +211,17 @@ def main(source_api: str, start_date: date, end_date: date, lookback_days: int) 
                 "source_api":    source_api,
             })
             inserted = result.rowcount
+            log.info("Query selesai: %d baris di-insert, durasi=%.1fs",
+                     inserted, time.monotonic() - t_query)
+        log.info("Transaksi di-commit")
     finally:
         engine.dispose()
+        log.info("Koneksi database ditutup")
 
-    print(
-        f"refresh_recording_tms_api: Agree {start_date} s/d {end_date - timedelta(days=1)}, "
-        f"lookback {lookback_days} hari, inserted {inserted} row(s) (ON CONFLICT DO NOTHING)."
+    log.info(
+        "SELESAI: Agree %s s/d %s, lookback %d hari, inserted %d row(s) (ON CONFLICT DO NOTHING), "
+        "total durasi=%.1fs",
+        start_date, end_date - timedelta(days=1), lookback_days, inserted, time.monotonic() - t_start,
     )
 
 
@@ -224,5 +251,5 @@ if __name__ == "__main__":
         main(source_api=args.source_api, start_date=args.start_date,
              end_date=args.end_date, lookback_days=args.lookback_days)
     except Exception as e:
-        print(f"ERROR: Failed to run job: {_error_message(e)}", file=sys.stderr)
+        log.error("Failed to run job: %s", _error_message(e))
         sys.exit(1)  # wajib non-nol agar cron tidak
