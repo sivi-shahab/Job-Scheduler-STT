@@ -24,7 +24,7 @@ Cara pasang crontab (HANYA 1 baris untuk SEMUA job):
         /data/app_scheduler/run_scheduler.py >> /home/sys-adm/logs/scheduler_cron.log 2>&1
 
     scheduler_cron.log hanya menangkap error yang terjadi SEBELUM logging
-    siap (mis. import gagal). Log normal ditulis ke LOG_DIR/aps_jobs.log.
+    siap (mis. import gagal). Log normal ditulis ke SCHEDULER_LOG_DIR/aps_jobs.log.
 
 PENTING saat migrasi: matikan dulu service APScheduler lama, kalau tidak
 job akan jalan dobel (sekali dari service lama, sekali dari cron).
@@ -68,35 +68,15 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-BASE_DIR = Path(__file__).parent.resolve()
-TZ = ZoneInfo("Asia/Jakarta")
+from env_config import env, env_bool, env_int, env_list
 
-
-def _load_env_file(path: Path):
-    """Baca KEY=VALUE dari .env ke os.environ (env yang sudah ada tidak
-    ditimpa). Sengaja tanpa python-dotenv supaya tidak butuh dependency
-    tambahan di server air-gapped."""
-    if not path.is_file():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip().removeprefix("export ").strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        os.environ.setdefault(key, val)
-
-
-_load_env_file(BASE_DIR / ".env")
+TZ = ZoneInfo(env("SCHEDULER_TIMEZONE"))
 
 
 # ==============================================================
 # LOGGING
 # ==============================================================
-LOG_DIR = Path(os.getenv("LOG_DIR", "/home/sys-adm/logs"))
+LOG_DIR = Path(env("SCHEDULER_LOG_DIR"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 log = logging.getLogger("run_scheduler")
@@ -105,7 +85,9 @@ _formatter = logging.Formatter(
     "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S%z"
 )
 _file_handler = RotatingFileHandler(
-    LOG_DIR / "aps_jobs.log", maxBytes=5_000_000, backupCount=5
+    LOG_DIR / "aps_jobs.log",
+    maxBytes=env_int("SCHEDULER_LOG_MAX_BYTES"),
+    backupCount=env_int("SCHEDULER_LOG_BACKUP_COUNT"),
 )
 _file_handler.setFormatter(_formatter)
 log.addHandler(_file_handler)
@@ -121,25 +103,10 @@ if sys.stdout.isatty():
 # PARAMETER JADWAL -- dibaca dari .env, BUKAN hardcode. Ubah jadwal cukup
 # edit .env, TIDAK perlu sentuh script ini maupun crontab.
 #
-# Contoh isi .env:
-#   JOB1_TIMES=07:00,11:00,13:00,15:00,16:00
-#   JOB1_DAYS=*
-#   JOB2_TIMES=07:05,11:05,13:05,15:05,16:05
-#   JOB2_DAYS=mon-fri
-#   JOB3_TIMES=07:45,11:45,13:45,15:45,16:45
-#   JOB3_DAYS=*
-#
 # TIMES: daftar HH:MM dipisah koma. Diisi KOSONG (JOB1_TIMES=) = job nonaktif.
-#        Tidak ditulis sama sekali di .env = pakai default di bawah.
 # DAYS : "*" = tiap hari, "mon-fri", "mon-sat", "mon,wed,fri", "sat-sun".
 # ==============================================================
 _DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-
-DEFAULT_TIMES = {
-    "job1": "07:00,11:00,13:00,15:00,16:00",
-    "job2": "07:05,11:05,13:05,15:05,16:05",
-    "job3": "07:45,11:45,13:45,15:45,16:45",
-}
 
 
 def _parse_times(job_name: str) -> list[tuple[int, int]]:
@@ -147,9 +114,7 @@ def _parse_times(job_name: str) -> list[tuple[int, int]]:
     salah dilewati dengan WARNING -- typo 1 slot TIDAK bikin scheduler crash,
     slot lain tetap jalan."""
     env_key = f"{job_name.upper()}_TIMES"
-    raw = os.environ.get(env_key)
-    if raw is None:
-        raw = DEFAULT_TIMES[job_name]
+    raw = env(env_key)
 
     slots = set()
     for part in raw.split(","):
@@ -169,7 +134,7 @@ def _parse_days(job_name: str) -> set[int]:
     """'mon-fri' -> {0,1,2,3,4} (0 = Senin, sama seperti datetime.weekday()).
     Format salah -> WARNING dan fallback ke tiap hari."""
     env_key = f"{job_name.upper()}_DAYS"
-    raw = (os.environ.get(env_key) or "*").strip().lower()
+    raw = env(env_key).strip().lower()
     if raw == "*":
         return set(range(7))
 
@@ -198,24 +163,24 @@ JOB_SCHEDULE = {
 
 # Toleransi telat (menit): slot yang sudah lewat lebih dari ini dianggap
 # terlewat. Pengganti misfire_grace_time APScheduler (dulu 15 menit).
-MISFIRE_GRACE_MIN = int(os.getenv("MISFIRE_GRACE_MIN", "15"))
+MISFIRE_GRACE_MIN = env_int("MISFIRE_GRACE_MIN")
 
 # true = job antre (tidak pernah jalan bersamaan); false = boleh paralel.
-JOB_SERIAL = os.getenv("JOB_SERIAL", "true").strip().lower() in ("1", "true", "yes")
+JOB_SERIAL = env_bool("JOB_SERIAL")
 
 # true = Job 2 hanya jalan kalau Job 1 sukses hari ini (aturan sequential).
 # Default false, sama dengan perilaku lama (cek ini sebelumnya di-comment).
-JOB2_REQUIRE_JOB1 = os.getenv("JOB2_REQUIRE_JOB1", "false").strip().lower() in ("1", "true", "yes")
+JOB2_REQUIRE_JOB1 = env_bool("JOB2_REQUIRE_JOB1")
 
 # Retry untuk Job 1 & Job 2 (command eksternal).
-RETRIES = int(os.getenv("RETRIES", "2"))
-RETRY_DELAY_SEC = int(os.getenv("RETRY_DELAY_SEC", "30"))
+RETRIES = env_int("RETRIES")
+RETRY_DELAY_SEC = env_int("RETRY_DELAY_SEC")
 # Batas waktu 1 kali percobaan command. Tanpa ini, job yang hang memegang
 # lock selamanya dan job itu tidak akan pernah jalan lagi.
-JOB_TIMEOUT_SEC = int(os.getenv("JOB_TIMEOUT_SEC", "3600"))
+JOB_TIMEOUT_SEC = env_int("JOB_TIMEOUT_SEC")
 
-STATE_DIR = Path(os.getenv("STATE_DIR", "/home/sys-adm"))
-LOCK_DIR = Path(os.getenv("LOCK_DIR", "/tmp"))
+STATE_DIR = Path(env("STATE_DIR"))
+LOCK_DIR = Path(env("LOCK_DIR"))
 
 # File penanda "slot jadwal X job ini sudah dijalankan" -- isinya
 # "YYYY-MM-DD HH:MM". Mencegah slot yang sama jalan ulang di menit berikutnya.
@@ -226,66 +191,49 @@ JOB1_SUCCESS_FILE = STATE_DIR / ".job1_success_date"  # dibaca Job 2 bila JOB2_R
 # ==============================================================
 # KONFIGURASI COMMAND JOB 1 & JOB 2
 # ==============================================================
-JOB1_CMD = os.getenv(
-    "JOB1_CMD",
-    "cd /data/api_insert_table/app && "
-    "/home/sys-adm/miniconda3/bin/conda run -p /data/api_insert_table "
-    "--no-capture-output python refresh_recording_tms_api.py --source-api http://localhost:8888",
-)
-JOB2_CMD = os.getenv(
-    "JOB2_CMD",
-    "cd /home/sys-adm && "
-    "/home/sys-adm/miniconda3/bin/conda run -n process_recording "
-    "--no-capture-output python /home/sys-adm/process_recording.py",
-)
+JOB1_CMD = env("JOB1_CMD")
+JOB2_CMD = env("JOB2_CMD")
 
 
 # ==============================================================
 # KONFIGURASI JOB 3
 # ==============================================================
 # App A: daftar recording cashline (H-1, processed, context=cashline).
-RECORDING_API_URL = os.getenv("RECORDING_API_URL", "http://localhost:8002/recording/tms-cashline")
+RECORDING_API_URL = env("RECORDING_API_URL")
 # Endpoint asli cashline-ntb (App A) -- dipakai untuk warming cache PROAKTIF.
-CASHLINE_NTB_API_BASE = os.getenv("CASHLINE_NTB_API_BASE", "http://localhost:8002/campaign/cashline-ntb")
+CASHLINE_NTB_API_BASE = env("CASHLINE_NTB_API_BASE")
 # Download PDF (:8010) -- endpoint STREAMING (plural), byte PDF dikirim
 # langsung, bukan redirect 307 ke presigned CDN.
-DOWNLOAD_BASE_URL = os.getenv("DOWNLOAD_BASE_URL", "http://localhost:8010/api/downloads")
+DOWNLOAD_BASE_URL = env("DOWNLOAD_BASE_URL")
 # API key WAJIB diisi di .env -- jangan hardcode secret di source code.
-DOWNLOAD_API_KEY = os.getenv("DOWNLOAD_API_KEY", "")
+DOWNLOAD_API_KEY = env("DOWNLOAD_API_KEY")
 # Upload transcript App B (:4000).
-UPLOAD_API_URL = os.getenv("UPLOAD_API_URL", "http://localhost:4000/upload_transcript")
-UPLOAD_CAMPAIGN = os.getenv("UPLOAD_CAMPAIGN", "Cashline")
+UPLOAD_API_URL = env("UPLOAD_API_URL")
+UPLOAD_CAMPAIGN = env("UPLOAD_CAMPAIGN")
 # Campaign New To Bank Eksternal (TMS context NTB002): data acuannya beda dari
 # Cashline dan di App B harus masuk campaign tersendiri, bukan "Cashline".
 # Pencocokan nama tidak peka huruf besar/kecil & spasi tepi.
-NTB_CAMPAIGNS = {
-    c.strip().casefold()
-    for c in os.getenv("JOB3_NTB_CAMPAIGNS", "New To Bank Eksternal").split(",")
-    if c.strip()
-}
-NTB_UPLOAD_CAMPAIGN = os.getenv("NTB_UPLOAD_CAMPAIGN", "New To Bank Eksternal")
-NTB_EKSTERNAL_API_BASE = os.getenv(
-    "NTB_EKSTERNAL_API_BASE", "http://localhost:8002/campaign/new-to-bank-eksternal"
-)
+NTB_CAMPAIGNS = {c.casefold() for c in env_list("JOB3_NTB_CAMPAIGNS")}
+NTB_UPLOAD_CAMPAIGN = env("NTB_UPLOAD_CAMPAIGN")
+NTB_EKSTERNAL_API_BASE = env("NTB_EKSTERNAL_API_BASE")
 # Daftar transkrip App B -- untuk melewati grup yang PDF-nya sudah diupload.
-LIST_TRANSCRIPTS_URL = os.getenv("LIST_TRANSCRIPTS_URL", "http://localhost:4000/list_transcripts")
+LIST_TRANSCRIPTS_URL = env("LIST_TRANSCRIPTS_URL")
 # Campaign yang diproses (13 Okt 2026: CashLine Non Bank ikut, sebelumnya
 # hanya NTB sehingga tiket CLENB tidak pernah masuk Results App B).
-JOB3_TARGET_CAMPAIGNS = {
-    c.strip()
-    for c in os.getenv("JOB3_TARGET_CAMPAIGNS", "CashLine NTB,CashLine Non Bank").split(",")
-    if c.strip()
-}
+JOB3_TARGET_CAMPAIGNS = set(env_list("JOB3_TARGET_CAMPAIGNS"))
 # Folder kerja PDF.
-PDF_WORK_DIR = Path(os.getenv("PDF_WORK_DIR", "/home/sys-adm/tms_pdf"))
-HTTP_TIMEOUT = int(os.getenv("HTTP_TIMEOUT", "60"))
+PDF_WORK_DIR = Path(env("PDF_WORK_DIR"))
+HTTP_TIMEOUT = env_int("HTTP_TIMEOUT")
 # Worker paralel untuk warming cache -- dibatasi supaya tidak membanjiri App A.
-WARM_MAX_WORKERS = int(os.getenv("WARM_MAX_WORKERS", "4"))
+WARM_MAX_WORKERS = env_int("WARM_MAX_WORKERS")
+# Jumlah baris maksimum saat cek duplikat, dan ukuran chunk download PDF (byte).
+DEDUP_LIST_LIMIT = env_int("DEDUP_LIST_LIMIT")
+DOWNLOAD_CHUNK_SIZE = env_int("DOWNLOAD_CHUNK_SIZE")
 
 # Auth App B (login -> JWT Bearer).
-APPB_LOGIN_URL = os.getenv("APPB_LOGIN_URL", "http://localhost:4000/auth/login")
-APPB_USERNAME = os.getenv("APPB_USERNAME", "")
-APPB_PASSWORD = os.getenv("APPB_PASSWORD", "")
+APPB_LOGIN_URL = env("APPB_LOGIN_URL")
+APPB_USERNAME = env("APPB_USERNAME")
+APPB_PASSWORD = env("APPB_PASSWORD")
 
 
 # ==============================================================
@@ -486,7 +434,7 @@ def _download_pdf(tiket_id: str) -> Path:
     r = requests.get(url, headers={"X-API-Key": DOWNLOAD_API_KEY}, timeout=HTTP_TIMEOUT, stream=True)
     r.raise_for_status()
     with open(out, "wb") as f:
-        for chunk in r.iter_content(chunk_size=8192):
+        for chunk in r.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
             if chunk:
                 f.write(chunk)
     if out.stat().st_size == 0:
@@ -547,7 +495,7 @@ def _already_uploaded_files(group_key: str) -> Optional[set]:
         try:
             r = requests.get(
                 LIST_TRANSCRIPTS_URL, headers=_appb_auth_headers(),
-                params={"ticket_id": group_key, "limit": 100}, timeout=HTTP_TIMEOUT,
+                params={"ticket_id": group_key, "limit": DEDUP_LIST_LIMIT}, timeout=HTTP_TIMEOUT,
             )
         except Exception as e:
             log.warning("JOB-3: cek duplikat id=%s GAGAL: %s", group_key, e)

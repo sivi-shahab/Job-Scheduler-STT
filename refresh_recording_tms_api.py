@@ -1,7 +1,7 @@
 """Batch ETL: mengisi ``dashboard.recording_tms_api`` dari TMS prospect time frame + rekaman.
 
-Job ini mengambil prospek berstatus Agree dalam rentang tanggal tertentu (default:
-kemarin + hari ini) dari ``tms_prospect_time_frame`` (replika ecentrix), menentukan
+Job ini mengambil prospek berstatus Agree dalam rentang tanggal tertentu (default
+diatur JOB1_START_DAYS_BACK / JOB1_END_DAYS_AHEAD di .env) dari ``tms_prospect_time_frame`` (replika ecentrix), menentukan
 agent yang berhak atas Agree tersebut, lalu menjodohkannya dengan rekaman e-centrix.
 Baris hasil dipakai downstream (speech-to-text) lewat ``status_data IS NULL``.
 
@@ -11,7 +11,7 @@ Aturan bisnis:
        terakhir (group_id = 'Agent Tele Test') yang menghubungi ticket + campaign
        yang sama sebelum waktu Agree, tanpa batas tanggal dan apa pun statusnya.
 3. Recording diambil dari agent tersebut untuk nasabah yang sama, durasi > 60 detik,
-       dalam N hari kalender ke belakang (default 7, ``--lookback-days``) dari
+       dalam N hari kalender ke belakang (JOB1_LOOKBACK_DAYS / ``--lookback-days``) dari
        **tanggal Agree** s/d akhir hari Agree. Semua recording yang memenuhi syarat
        dimasukkan (satu baris per recording).
 4. ``mis_date`` / ``julian_mis_date`` diambil dari ``last_contact_time``
@@ -30,7 +30,7 @@ sehingga aman dijalankan berulang kali (mis. tiap jam). Unique index
 Usage::
 
     cd app
-    # default: Agree kemarin + hari ini, lookback 7 hari
+    # rentang & lookback sesuai .env
     python refresh_recording_tms_api.py --source-api http://localhost:8888
 
     # backfill rentang tertentu (end-date eksklusif)
@@ -38,7 +38,8 @@ Usage::
         --start-date 2026-10-02 --end-date 2026-10-03 --lookback-days 7
 
 Env:
-    DATABASE_URL -- URI SQLAlchemy lengkap, dibaca dari ``.env`` di direktori kerja.
+    DATABASE_URL dan JOB1_* -- lihat .env. Dibaca lewat env_config.py (.env di
+    folder yang sama dengan env_config.py).
 
 Index (dibuat sekali; yang unique wajib)::
 
@@ -53,33 +54,28 @@ from datetime import date, timedelta
 import argparse
 import sys
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import create_engine, text
 
-
-class Settings(BaseSettings):
-    """Konfigurasi job dari environment variable atau ``.env`` (relatif ke CWD)."""
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
-    DATABASE_URL: str
-
-    @property
-    def sqlalchemy_uri(self) -> str:
-        return self.DATABASE_URL
+from env_config import env, env_int, env_list
 
 
-# --- Table Names (kutip bila nama tabel mixed-case di PostgreSQL) ---
-TABLE_TIME_FRAME = '"manaf_tms_prospect_time_frame"'
-TABLE_RECORDING  = '"MANAF_ecentrix_recording"'
-TABLE_CAMPAIGN   = '"tms_campaign"'
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+# --- Table Names (di .env tanpa kutip; dikutip di sini karena bisa mixed-case) ---
+TABLE_TIME_FRAME = f'"{env("JOB1_TABLE_TIME_FRAME")}"'
+TABLE_RECORDING  = f'"{env("JOB1_TABLE_RECORDING")}"'
+TABLE_CAMPAIGN   = f'"{env("JOB1_TABLE_CAMPAIGN")}"'
 
 # --- Business rules ---
-MICROSITE_AGENT          = "UPDATE BY MICROSITE"
-AGENT_GROUP              = "Agent Tele Test"
-MIN_DURATION_SEC         = 60
-DEFAULT_LOOKBACK_DAYS    = 9
-EXCLUDED_CAMPAIGNS       = ("ACT02", "ACT01", "001", "LTNTest", "test01", "AKT", "ALLO", "SPLACT")
+MICROSITE_AGENT          = env("JOB1_MICROSITE_AGENT")
+AGENT_GROUP              = env("JOB1_AGENT_GROUP")
+MIN_DURATION_SEC         = env_int("JOB1_MIN_DURATION_SEC")
+DEFAULT_LOOKBACK_DAYS    = env_int("JOB1_LOOKBACK_DAYS")
+EXCLUDED_CAMPAIGNS       = env_list("JOB1_EXCLUDED_CAMPAIGNS")
 
-_excluded_sql = ", ".join(f"'{c}'" for c in EXCLUDED_CAMPAIGNS)
+_excluded_sql = ", ".join(_sql_literal(c) for c in EXCLUDED_CAMPAIGNS)
 
 
 INSERT_SQL = f"""
@@ -101,20 +97,20 @@ WITH base AS (                                   -- Agree terakhir per ticket + 
 filled AS (                                      -- microsite -> agent terakhir di grup agent
     SELECT
         b.*,
-        CASE WHEN b.agent_id_raw = '{MICROSITE_AGENT}'
+        CASE WHEN b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
              THEN h.created_by   ELSE b.agent_id_raw     END AS agent_id,
-        CASE WHEN b.agent_id_raw = '{MICROSITE_AGENT}'
+        CASE WHEN b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
              THEN h.created_time ELSE b.created_time_raw END AS last_contact_time
     FROM base b
     LEFT JOIN LATERAL (
         SELECT x.created_by, x.created_time
         FROM dashboard.{TABLE_TIME_FRAME} x
-        WHERE b.agent_id_raw = '{MICROSITE_AGENT}'
+        WHERE b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
           AND x.ticket_id   = b.id
           AND x.campaign_id = b.campaign_code
-          AND x.group_id    = '{AGENT_GROUP}'
+          AND x.group_id    = {_sql_literal(AGENT_GROUP)}
           AND x.created_by IS NOT NULL
-          AND x.created_by <> '{MICROSITE_AGENT}'
+          AND x.created_by <> {_sql_literal(MICROSITE_AGENT)}
           AND x.created_time < b.created_time_raw
         ORDER BY x.created_time DESC
         LIMIT 1
@@ -182,8 +178,7 @@ def main(source_api: str, start_date: date, end_date: date, lookback_days: int) 
     if lookback_days < 0:
         raise ValueError(f"lookback_days ({lookback_days}) tidak boleh negatif")
 
-    settings = Settings()
-    engine = create_engine(settings.sqlalchemy_uri, pool_pre_ping=True, future=True)
+    engine = create_engine(env("DATABASE_URL"), pool_pre_ping=True, future=True)
 
     try:
         with engine.begin() as conn:
@@ -217,10 +212,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--source-api", required=True,
                     help="Tag sumber untuk kolom source_api (mis. http://localhost:8888 atau nama job)")
-    ap.add_argument("--start-date", type=date.fromisoformat, default=today - timedelta(days=5),
-                    help="Tanggal awal Agree, inklusif (YYYY-MM-DD). Default: kemarin")
-    ap.add_argument("--end-date", type=date.fromisoformat, default=today + timedelta(days=1),
-                    help="Tanggal akhir Agree, eksklusif (YYYY-MM-DD). Default: besok (hari ini ikut)")
+    ap.add_argument("--start-date", type=date.fromisoformat, default=today - timedelta(days=env_int("JOB1_START_DAYS_BACK")),
+                    help="Tanggal awal Agree, inklusif (YYYY-MM-DD). Default: hari ini - JOB1_START_DAYS_BACK")
+    ap.add_argument("--end-date", type=date.fromisoformat, default=today + timedelta(days=env_int("JOB1_END_DAYS_AHEAD")),
+                    help="Tanggal akhir Agree, eksklusif (YYYY-MM-DD). Default: hari ini + JOB1_END_DAYS_AHEAD")
     ap.add_argument("--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS,
                     help=f"Jumlah hari ke belakang dari tanggal Agree untuk recording. Default: {DEFAULT_LOOKBACK_DAYS}")
     args = ap.parse_args()
