@@ -149,7 +149,8 @@ joined AS (                                      -- recording: (last_contact - N
           AND rr.duration      > {MIN_DURATION_SEC}
           AND rr.file_path IS NOT NULL
           AND rr.created_time >= a.last_contact_time::date - (:lookback_days * INTERVAL '1 day')  -- DIUBAH
-          AND rr.created_time <  a.last_contact_time::date 
+          AND rr.created_time <  a.last_contact_time::date + INTERVAL '1 day'
+)
 INSERT INTO dashboard.recording_tms_api (
   tiket_id, file_path,
   julian_mis_date, mis_date, id, prospect_id, customer_id, cust_name,

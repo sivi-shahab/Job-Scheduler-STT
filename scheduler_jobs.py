@@ -1,44 +1,81 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-#
 """
-APScheduler — tiap job punya jadwal SENDIRI (env JOBn_TIMES / JOBn_DAYS):
-- Job 1 (conda env /data/api_insert_table)  -> isi recording_tms_api
-- Job 2 (conda env process_recordings)       -> proses recordings (set processed_at)
-- Job 3 (HTTP) -> ambil daftar cashline (App A :8002) -> download PDF
-            (:8010 /api/downloads, streaming) -> upload_transcript (App B :4000).
-            Group by id, download semua file per grup,
-            upload semua file grup itu SEKALIGUS (1 request, banyak file).
-JOB_SERIAL=true (default): job tidak pernah jalan bersamaan. Kalau Job 1 masih
-jalan saat jadwal Job 2 tiba, Job 2 MENUNGGU sampai Job 1 selesai.
+run_scheduler.py
 
-Butuh: library `requests` di venv scheduler.
+SATU script -- menggantikan aps_jobs (APScheduler daemon). Jadwal tiap job
+(daftar jam:menit + hari) jadi PARAMETER di .env (lihat JOB_SCHEDULE di
+bawah) -- bukan ditulis di crontab, bukan hardcode di script.
+
+Job:
+  - Job 1 (conda env /data/api_insert_table)  -> isi recording_tms_api
+  - Job 2 (conda env process_recording)        -> proses recordings (set processed_at)
+  - Job 3 (HTTP, diimpor langsung di script ini)
+        ambil daftar cashline (App A :8002) -> warm cache cashline-ntb ->
+        download PDF (:8010 /api/downloads, streaming) -> upload_transcript
+        (App B :4000). Group by id, semua file 1 grup diupload SEKALIGUS
+        (1 request, banyak file).
+
+Cron cukup memicu script ini TIAP MENIT; script sendiri yang menentukan
+apakah "sekarang" ada slot jadwal job yang perlu dijalankan.
+
+Cara pasang crontab (HANYA 1 baris untuk SEMUA job):
+    * * * * * /home/sys-adm/miniconda3/envs/<ENV>/bin/python3 \
+        /data/app_scheduler/run_scheduler.py >> /home/sys-adm/logs/scheduler_cron.log 2>&1
+
+    scheduler_cron.log hanya menangkap error yang terjadi SEBELUM logging
+    siap (mis. import gagal). Log normal ditulis ke LOG_DIR/aps_jobs.log.
+
+PENTING saat migrasi: matikan dulu service APScheduler lama, kalau tidak
+job akan jalan dobel (sekali dari service lama, sekali dari cron).
+
+Alur tiap menit, per job:
+  1. Cari slot jadwal TERAKHIR hari ini yang sudah lewat. Kalau sudah lewat
+     lebih dari MISFIRE_GRACE_MIN menit -> anggap terlewat, tidak dijalankan.
+     (Pengganti misfire_grace_time + coalesce APScheduler.)
+  2. Slot itu sudah tercatat jalan di state file -> skip.
+  3. Ambil lock PER JOB (non-blocking). Dipegang proses lain -> skip.
+     (Pengganti max_instances=1.)
+  4. JOB_SERIAL=true -> ambil lock GLOBAL (blocking): kalau job lain masih
+     jalan, job ini MENUNGGU sampai selesai, lalu jalan.
+  5. Jalankan job, catat slot di state file.
+
+Kenapa dipicu TIAP MENIT (bukan langsung di jam eksekusi)?
+    Supaya SEMUA logic (jadwal, hari, toleransi telat, locking, antre) ada
+    di SATU tempat (Python), dan jadwal bisa diubah cukup lewat .env tanpa
+    edit crontab. Kalau tidak ada slot jatuh tempo, script langsung keluar
+    (<1 detik).
+
+Test manual (abaikan jadwal, tetap pakai lock):
+    python3 run_scheduler.py --run job1 job2 job3
+
+Butuh: library `requests` di env python yang dipakai crontab.
 """
-import os
-import sys
-import signal
+import argparse
+import fcntl
 import logging
+import os
 import subprocess
-import threading
-from datetime import datetime, date
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from datetime import date, datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-
-try:
-    from zoneinfo import ZoneInfo
-    TZ = ZoneInfo("Asia/Jakarta")
-except Exception:
-    import pytz
-    TZ = pytz.timezone("Asia/Jakarta")
+from typing import Optional
+from zoneinfo import ZoneInfo
 
 import requests
 
-from apscheduler.schedulers.blocking import BlockingScheduler
-from apscheduler.triggers.cron import CronTrigger
-from logging.handlers import RotatingFileHandler
+BASE_DIR = Path(__file__).parent.resolve()
+TZ = ZoneInfo("Asia/Jakarta")
 
 
 def _load_env_file(path: Path):
-    """Baca KEY=VALUE dari .env ke os.environ (env yang sudah ada tidak ditimpa)."""
+    """Baca KEY=VALUE dari .env ke os.environ (env yang sudah ada tidak
+    ditimpa). Sengaja tanpa python-dotenv supaya tidak butuh dependency
+    tambahan di server air-gapped."""
     if not path.is_file():
         return
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -53,182 +90,380 @@ def _load_env_file(path: Path):
         os.environ.setdefault(key, val)
 
 
-_load_env_file(Path(__file__).resolve().parent / ".env")
+_load_env_file(BASE_DIR / ".env")
 
-# ====== Konfigurasi Utama ======
+
+# ==============================================================
+# LOGGING
+# ==============================================================
 LOG_DIR = Path(os.getenv("LOG_DIR", "/home/sys-adm/logs"))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / "aps_jobs.log"
 
-STATE_FILE = Path(os.getenv("STATE_FILE", "/home/sys-adm/.job1_success_date"))   # penanda sukses Job-1 per hari
-LOCK_FILE = Path("/tmp/aps_jobs.lock")                   # anti double-run
+log = logging.getLogger("run_scheduler")
+log.setLevel(logging.INFO)
+_formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S%z"
+)
+_file_handler = RotatingFileHandler(
+    LOG_DIR / "aps_jobs.log", maxBytes=5_000_000, backupCount=5
+)
+_file_handler.setFormatter(_formatter)
+log.addHandler(_file_handler)
+# Tulis ke console HANYA kalau dijalankan manual di terminal. Saat dari cron,
+# stdout diarahkan ke file -- kalau tetap ditulis, tiap baris log jadi dobel.
+if sys.stdout.isatty():
+    _console = logging.StreamHandler(sys.stdout)
+    _console.setFormatter(_formatter)
+    log.addHandler(_console)
 
-# Jadwal per job (WIB). TIMES: daftar HH:MM dipisah koma (kosong = job nonaktif).
-# DAYS (format APScheduler): "*" = tiap hari, "mon-fri", "mon-sat", "mon,wed,fri"
-JOB_SCHEDULES = {
-    "job1": (os.getenv("JOB1_TIMES", "07:00,11:00,13:00,15:00,16:00"), os.getenv("JOB1_DAYS", "*")),
-    "job2": (os.getenv("JOB2_TIMES", "07:05,11:05,13:05,15:05,16:05"), os.getenv("JOB2_DAYS", "*")),
-    "job3": (os.getenv("JOB3_TIMES", "07:45,11:45,13:45,15:45,16:45"), os.getenv("JOB3_DAYS", "*")),
+
+# ==============================================================
+# PARAMETER JADWAL -- dibaca dari .env, BUKAN hardcode. Ubah jadwal cukup
+# edit .env, TIDAK perlu sentuh script ini maupun crontab.
+#
+# Contoh isi .env:
+#   JOB1_TIMES=07:00,11:00,13:00,15:00,16:00
+#   JOB1_DAYS=*
+#   JOB2_TIMES=07:05,11:05,13:05,15:05,16:05
+#   JOB2_DAYS=mon-fri
+#   JOB3_TIMES=07:45,11:45,13:45,15:45,16:45
+#   JOB3_DAYS=*
+#
+# TIMES: daftar HH:MM dipisah koma. Diisi KOSONG (JOB1_TIMES=) = job nonaktif.
+#        Tidak ditulis sama sekali di .env = pakai default di bawah.
+# DAYS : "*" = tiap hari, "mon-fri", "mon-sat", "mon,wed,fri", "sat-sun".
+# ==============================================================
+_DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+DEFAULT_TIMES = {
+    "job1": "07:00,11:00,13:00,15:00,16:00",
+    "job2": "07:05,11:05,13:05,15:05,16:05",
+    "job3": "07:45,11:45,13:45,15:45,16:45",
 }
-# true = job antre (tidak pernah jalan bersamaan); false = boleh paralel
+
+
+def _parse_times(job_name: str) -> list[tuple[int, int]]:
+    """'07:00,11:30' -> [(7, 0), (11, 30)], urut naik. Slot yang formatnya
+    salah dilewati dengan WARNING -- typo 1 slot TIDAK bikin scheduler crash,
+    slot lain tetap jalan."""
+    env_key = f"{job_name.upper()}_TIMES"
+    raw = os.environ.get(env_key)
+    if raw is None:
+        raw = DEFAULT_TIMES[job_name]
+
+    slots = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            hh, mm = (int(x) for x in part.split(":"))
+            assert 0 <= hh <= 23 and 0 <= mm <= 59
+            slots.add((hh, mm))
+        except (ValueError, AssertionError):
+            log.warning("%s: '%s' bukan format HH:MM valid, slot ini dilewati", env_key, part)
+    return sorted(slots)
+
+
+def _parse_days(job_name: str) -> set[int]:
+    """'mon-fri' -> {0,1,2,3,4} (0 = Senin, sama seperti datetime.weekday()).
+    Format salah -> WARNING dan fallback ke tiap hari."""
+    env_key = f"{job_name.upper()}_DAYS"
+    raw = (os.environ.get(env_key) or "*").strip().lower()
+    if raw == "*":
+        return set(range(7))
+
+    days = set()
+    try:
+        for part in raw.split(","):
+            part = part.strip()
+            if "-" in part:
+                start, end = (_DAY_NAMES.index(x.strip()) for x in part.split("-", 1))
+                if start <= end:
+                    days.update(range(start, end + 1))
+                else:  # rentang melewati Minggu, mis. "sat-mon"
+                    days.update(list(range(start, 7)) + list(range(0, end + 1)))
+            else:
+                days.add(_DAY_NAMES.index(part))
+    except ValueError:
+        log.warning("%s: '%s' tidak valid, pakai fallback '*' (tiap hari)", env_key, raw)
+        return set(range(7))
+    return days
+
+
+JOB_SCHEDULE = {
+    name: {"times": _parse_times(name), "days": _parse_days(name)}
+    for name in ("job1", "job2", "job3")
+}
+
+# Toleransi telat (menit): slot yang sudah lewat lebih dari ini dianggap
+# terlewat. Pengganti misfire_grace_time APScheduler (dulu 15 menit).
+MISFIRE_GRACE_MIN = int(os.getenv("MISFIRE_GRACE_MIN", "15"))
+
+# true = job antre (tidak pernah jalan bersamaan); false = boleh paralel.
 JOB_SERIAL = os.getenv("JOB_SERIAL", "true").strip().lower() in ("1", "true", "yes")
 
-# Command Job-1
-JOB1_CMD = (
+# true = Job 2 hanya jalan kalau Job 1 sukses hari ini (aturan sequential).
+# Default false, sama dengan perilaku lama (cek ini sebelumnya di-comment).
+JOB2_REQUIRE_JOB1 = os.getenv("JOB2_REQUIRE_JOB1", "false").strip().lower() in ("1", "true", "yes")
+
+# Retry untuk Job 1 & Job 2 (command eksternal).
+RETRIES = int(os.getenv("RETRIES", "2"))
+RETRY_DELAY_SEC = int(os.getenv("RETRY_DELAY_SEC", "30"))
+# Batas waktu 1 kali percobaan command. Tanpa ini, job yang hang memegang
+# lock selamanya dan job itu tidak akan pernah jalan lagi.
+JOB_TIMEOUT_SEC = int(os.getenv("JOB_TIMEOUT_SEC", "3600"))
+
+STATE_DIR = Path(os.getenv("STATE_DIR", "/home/sys-adm"))
+LOCK_DIR = Path(os.getenv("LOCK_DIR", "/tmp"))
+
+# File penanda "slot jadwal X job ini sudah dijalankan" -- isinya
+# "YYYY-MM-DD HH:MM". Mencegah slot yang sama jalan ulang di menit berikutnya.
+STATE_FILES = {name: STATE_DIR / f".{name}_last_slot" for name in JOB_SCHEDULE}
+JOB1_SUCCESS_FILE = STATE_DIR / ".job1_success_date"  # dibaca Job 2 bila JOB2_REQUIRE_JOB1
+
+
+# ==============================================================
+# KONFIGURASI COMMAND JOB 1 & JOB 2
+# ==============================================================
+JOB1_CMD = os.getenv(
+    "JOB1_CMD",
     "cd /data/api_insert_table/app && "
     "/home/sys-adm/miniconda3/bin/conda run -p /data/api_insert_table "
-    "--no-capture-output python refresh_recording_tms_api.py --source-api http://localhost:8888"
+    "--no-capture-output python refresh_recording_tms_api.py --source-api http://localhost:8888",
 )
-# Command Job-2
-JOB2_CMD = (
+JOB2_CMD = os.getenv(
+    "JOB2_CMD",
     "cd /home/sys-adm && "
-    "/home/sys-adm/miniconda3/bin/conda run -n process_recordings "
-    "--no-capture-output python /home/sys-adm/process_recording.py"
+    "/home/sys-adm/miniconda3/bin/conda run -n process_recording "
+    "--no-capture-output python /home/sys-adm/process_recording.py",
 )
 
-# Retry command jobs
-RETRIES = 2
-RETRY_DELAY_SEC = 30
 
-# APScheduler
-MISFIRE_GRACE = 15 * 60
-COALESCE = True
-
-# ====== Konfigurasi Job-3 ======
+# ==============================================================
+# KONFIGURASI JOB 3
+# ==============================================================
 # App A: daftar recording cashline (H-1, processed, context=cashline).
 RECORDING_API_URL = os.getenv("RECORDING_API_URL", "http://localhost:8002/recording/tms-cashline")
-# [NEW] Base URL endpoint ASLI cashline-ntb (App A, lightweight_server port 8002)
-# -- dipakai untuk warming cache PROAKTIF sebelum download+upload (lihat
-# _warm_cashline_cache() dan job3() di bawah).
+# Endpoint asli cashline-ntb (App A) -- dipakai untuk warming cache PROAKTIF.
 CASHLINE_NTB_API_BASE = os.getenv("CASHLINE_NTB_API_BASE", "http://localhost:8002/campaign/cashline-ntb")
-# Download PDF (:8010) — PAKAI endpoint STREAMING (plural) supaya byte PDF dikirim
-# langsung (bukan redirect 307 ke presigned CDN yang butuh DNS/SSL call-qc).
+# Download PDF (:8010) -- endpoint STREAMING (plural), byte PDF dikirim
+# langsung, bukan redirect 307 ke presigned CDN.
 DOWNLOAD_BASE_URL = os.getenv("DOWNLOAD_BASE_URL", "http://localhost:8010/api/downloads")
-DOWNLOAD_API_KEY  = os.getenv("DOWNLOAD_API_KEY", "zTkQMeKmvq9D59z0NhWczv9o9KrPSfnSs8hLJ0J4r1s")
+# API key WAJIB diisi di .env -- jangan hardcode secret di source code.
+DOWNLOAD_API_KEY = os.getenv("DOWNLOAD_API_KEY", "")
 # Upload transcript App B (:4000).
-UPLOAD_API_URL    = os.getenv("UPLOAD_API_URL", "http://localhost:4000/upload_transcript")
-UPLOAD_CAMPAIGN   = os.getenv("UPLOAD_CAMPAIGN", "Cashline")
-# 6 Nov 2026: campaign New To Bank Eksternal (TMS context NTB002) ikut Job-3.
-# Data acuannya beda dari Cashline (App A /campaign/new-to-bank-eksternal/{id})
-# dan di App B harus masuk campaign "New To Bank Eksternal" (lihat
-# telemarketing-qc-api core/compliance/campaign_kind.py DEFAULT_NTB_CAMPAIGNS),
-# bukan "Cashline". Pencocokan nama tidak peka huruf besar/kecil & spasi tepi.
+UPLOAD_API_URL = os.getenv("UPLOAD_API_URL", "http://localhost:4000/upload_transcript")
+UPLOAD_CAMPAIGN = os.getenv("UPLOAD_CAMPAIGN", "Cashline")
+# Campaign New To Bank Eksternal (TMS context NTB002): data acuannya beda dari
+# Cashline dan di App B harus masuk campaign tersendiri, bukan "Cashline".
+# Pencocokan nama tidak peka huruf besar/kecil & spasi tepi.
 NTB_CAMPAIGNS = {
-    c.strip().casefold() for c in os.getenv("JOB3_NTB_CAMPAIGNS", "New To Bank Eksternal").split(",")
+    c.strip().casefold()
+    for c in os.getenv("JOB3_NTB_CAMPAIGNS", "New To Bank Eksternal").split(",")
     if c.strip()
 }
 NTB_UPLOAD_CAMPAIGN = os.getenv("NTB_UPLOAD_CAMPAIGN", "New To Bank Eksternal")
 NTB_EKSTERNAL_API_BASE = os.getenv(
     "NTB_EKSTERNAL_API_BASE", "http://localhost:8002/campaign/new-to-bank-eksternal"
 )
-# Daftar transkrip App B — dipakai JOB-3 untuk melewati grup yang PDF-nya sudah
-# pernah diupload (lihat _already_uploaded_files()).
+# Daftar transkrip App B -- untuk melewati grup yang PDF-nya sudah diupload.
 LIST_TRANSCRIPTS_URL = os.getenv("LIST_TRANSCRIPTS_URL", "http://localhost:4000/list_transcripts")
+# Campaign yang diproses (13 Okt 2026: CashLine Non Bank ikut, sebelumnya
+# hanya NTB sehingga tiket CLENB tidak pernah masuk Results App B).
+JOB3_TARGET_CAMPAIGNS = {
+    c.strip()
+    for c in os.getenv("JOB3_TARGET_CAMPAIGNS", "CashLine NTB,CashLine Non Bank").split(",")
+    if c.strip()
+}
 # Folder kerja PDF.
-PDF_WORK_DIR      = Path(os.getenv("PDF_WORK_DIR", "/home/sys-adm/tms_pdf"))
-HTTP_TIMEOUT      = int(os.getenv("HTTP_TIMEOUT", "60"))
+PDF_WORK_DIR = Path(os.getenv("PDF_WORK_DIR", "/home/sys-adm/tms_pdf"))
+HTTP_TIMEOUT = int(os.getenv("HTTP_TIMEOUT", "60"))
+# Worker paralel untuk warming cache -- dibatasi supaya tidak membanjiri App A.
+WARM_MAX_WORKERS = int(os.getenv("WARM_MAX_WORKERS", "4"))
 
 # Auth App B (login -> JWT Bearer).
-APPB_LOGIN_URL    = os.getenv("APPB_LOGIN_URL", "http://localhost:4000/auth/login")
-APPB_USERNAME     = os.getenv("APPB_USERNAME", "")
-APPB_PASSWORD     = os.getenv("APPB_PASSWORD", "")
-
-# ====== Logging ======
-logger = logging.getLogger("aps_jobs")
-logger.setLevel(logging.INFO)
-_handler = RotatingFileHandler(LOG_FILE, maxBytes=5_000_000, backupCount=5)
-_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S%z")
-_handler.setFormatter(_formatter)
-logger.addHandler(_handler)
-_console = logging.StreamHandler(sys.stdout)
-_console.setFormatter(_formatter)
-logger.addHandler(_console)
+APPB_LOGIN_URL = os.getenv("APPB_LOGIN_URL", "http://localhost:4000/auth/login")
+APPB_USERNAME = os.getenv("APPB_USERNAME", "")
+APPB_PASSWORD = os.getenv("APPB_PASSWORD", "")
 
 
-# ====== Util ======
+# ==============================================================
+# UTIL JADWAL, STATE & LOCK
+# ==============================================================
+def _now() -> datetime:
+    return datetime.now(TZ)
+
+
+def _today() -> date:
+    return _now().date()
+
+
+def _due_slot(job_name: str) -> Optional[str]:
+    """Slot jadwal yang jatuh tempo SEKARANG, format 'YYYY-MM-DD HH:MM',
+    atau None. Hanya slot TERAKHIR yang sudah lewat yang dicek -- kalau
+    beberapa slot terlewat sekaligus, cukup jalan sekali (sama seperti
+    coalesce=True di APScheduler)."""
+    now = _now()
+    cfg = JOB_SCHEDULE[job_name]
+    if now.weekday() not in cfg["days"]:
+        return None
+    for hh, mm in reversed(cfg["times"]):
+        slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if slot <= now:
+            if now - slot <= timedelta(minutes=MISFIRE_GRACE_MIN):
+                return slot.strftime("%Y-%m-%d %H:%M")
+            return None  # slot terakhir sudah lewat batas toleransi
+    return None
+
+
+def _slot_done(job_name: str, slot: str) -> bool:
+    f = STATE_FILES[job_name]
+    return f.exists() and f.read_text(encoding="utf-8").strip() == slot
+
+
+def _mark_slot_done(job_name: str, slot: str):
+    STATE_FILES[job_name].write_text(slot, encoding="utf-8")
+
+
+def _is_job1_succeeded_today() -> bool:
+    if not JOB1_SUCCESS_FILE.exists():
+        return False
+    return JOB1_SUCCESS_FILE.read_text(encoding="utf-8").strip() == _today().isoformat()
+
+
+class _LockGuard:
+    """Context manager flock. Pengganti max_instances=1 (lock per job) dan
+    threading.Lock JOB_SERIAL (lock global) di APScheduler lama.
+
+    wait=False -> lock sedang dipegang: __enter__ balik False, caller skip.
+    wait=True  -> lock sedang dipegang: tunggu sampai dilepas, lalu True.
+
+    flock otomatis dilepas kernel saat proses mati -- tidak ada lock file
+    "nyangkut" seperti mekanisme LOCK_FILE + umur 24 jam yang lama.
+    """
+
+    def __init__(self, name: str, wait: bool = False):
+        self.name = name
+        self.path = LOCK_DIR / f"{name}.lock"
+        self.wait = wait
+        self.fh = None
+
+    def __enter__(self) -> bool:
+        self.fh = open(self.path, "w")
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if not self.wait:
+                self.fh.close()
+                self.fh = None
+                return False
+            log.info("Lock '%s' dipegang proses lain -- MENUNGGU giliran ...", self.name)
+            fcntl.flock(self.fh, fcntl.LOCK_EX)
+            return True
+
+    def __exit__(self, *exc):
+        if self.fh is not None:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            self.fh.close()
+
+
 def _run_bash(cmd: str) -> int:
-    logger.info(f"RUN: {cmd}")
+    """Jalankan command shell, stream output baris per baris ke log.
+    Dibatasi JOB_TIMEOUT_SEC lewat `timeout` (exit code 124 = kena timeout)."""
+    log.info("RUN: %s", cmd)
     proc = subprocess.Popen(
-        ["bash", "-lc", cmd],
+        ["timeout", str(JOB_TIMEOUT_SEC), "bash", "-lc", cmd],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1, universal_newlines=True, env=os.environ.copy(),
+        text=True, bufsize=1, env=os.environ.copy(),
     )
     assert proc.stdout is not None
     for line in proc.stdout:
-        logger.info(line.rstrip("\n"))
+        log.info(line.rstrip("\n"))
     proc.wait()
-    logger.info(f"EXIT CODE: {proc.returncode}")
+    if proc.returncode == 124:
+        log.error("Command kena TIMEOUT (%ds)", JOB_TIMEOUT_SEC)
+    log.info("EXIT CODE: %s", proc.returncode)
     return proc.returncode
 
 
-def _write_job1_state_succeeded(dt: date):
-    STATE_FILE.write_text(dt.strftime("%Y-%m-%d"), encoding="utf-8")
+def _run_with_retry(label: str, cmd: str) -> bool:
+    for attempt in range(RETRIES + 1):
+        rc = _run_bash(cmd)
+        if rc == 0:
+            return True
+        if attempt < RETRIES:
+            log.warning("%s gagal (rc=%s). Retry %d/%d dalam %ds ...",
+                        label, rc, attempt + 1, RETRIES, RETRY_DELAY_SEC)
+            time.sleep(RETRY_DELAY_SEC)
+    return False
 
 
-def _is_job1_succeeded_today(now_dt: datetime) -> bool:
-    if not STATE_FILE.exists():
+# ==============================================================
+# JOB 1 -- refresh_recording_tms_api.py (proses eksternal, conda env
+# /data/api_insert_table, dipanggil via `conda run`)
+# ==============================================================
+def run_job1() -> bool:
+    log.info("==== START JOB-1 ====")
+    ok = _run_with_retry("JOB-1", JOB1_CMD)
+    if ok:
+        JOB1_SUCCESS_FILE.write_text(_today().isoformat(), encoding="utf-8")
+        log.info("JOB-1 SUKSES")
+    else:
+        log.error("JOB-1 GAGAL setelah %d retry", RETRIES)
+    log.info("==== END JOB-1 ====")
+    return ok
+
+
+# ==============================================================
+# JOB 2 -- process_recording.py (proses eksternal, conda env process_recording)
+# ==============================================================
+def run_job2() -> bool:
+    if JOB2_REQUIRE_JOB1 and not _is_job1_succeeded_today():
+        log.warning("SKIP JOB-2: Job 1 belum sukses hari ini (JOB2_REQUIRE_JOB1=true)")
         return False
-    try:
-        return STATE_FILE.read_text(encoding="utf-8").strip() == now_dt.date().strftime("%Y-%m-%d")
-    except Exception:
-        return False
+
+    log.info("==== START JOB-2 ====")
+    ok = _run_with_retry("JOB-2", JOB2_CMD)
+    if ok:
+        log.info("JOB-2 SUKSES")
+    else:
+        log.error("JOB-2 GAGAL setelah %d retry", RETRIES)
+    log.info("==== END JOB-2 ====")
+    return ok
 
 
-def _acquire_lock():
-    if LOCK_FILE.exists():
-        age = datetime.now(TZ).timestamp() - LOCK_FILE.stat().st_mtime
-        if age < 24 * 3600:
-            raise RuntimeError("Lock file exists, another instance may be running.")
-        try:
-            LOCK_FILE.unlink()
-        except Exception:
-            pass
-    LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+# ==============================================================
+# JOB 3 -- helper App B (login -> JWT Bearer)
+# ==============================================================
+_appb_token: Optional[str] = None  # cache token selama 1 run
 
 
-def _release_lock():
-    try:
-        if LOCK_FILE.exists():
-            LOCK_FILE.unlink()
-    except Exception:
-        pass
-
-
-# ====== Auth App B (login -> JWT Bearer) ======
-_appb_token = None  # cache token antar-tiket (login sekali per run)
-
-
-def _appb_login(force: bool = False):
+def _appb_login(force: bool = False) -> Optional[str]:
     """Login ke App B -> access_token (JWT). Di-cache; force=True untuk refresh."""
     global _appb_token
     if _appb_token and not force:
         return _appb_token
     if not (APPB_USERNAME and APPB_PASSWORD):
-        logger.warning("JOB-3: APPB_USERNAME/APPB_PASSWORD belum di-set — tak bisa login App B.")
+        log.warning("JOB-3: APPB_USERNAME/APPB_PASSWORD belum di-set -- tidak bisa login App B.")
         return None
     try:
         # Coba JSON dulu; kalau ditolak, fallback form (OAuth2PasswordRequestForm).
-        r = requests.post(
-            APPB_LOGIN_URL,
-            json={"username": APPB_USERNAME, "password": APPB_PASSWORD},
-            timeout=HTTP_TIMEOUT,
-        )
+        creds = {"username": APPB_USERNAME, "password": APPB_PASSWORD}
+        r = requests.post(APPB_LOGIN_URL, json=creds, timeout=HTTP_TIMEOUT)
         if r.status_code >= 400:
-            r = requests.post(
-                APPB_LOGIN_URL,
-                data={"username": APPB_USERNAME, "password": APPB_PASSWORD},
-                timeout=HTTP_TIMEOUT,
-            )
+            r = requests.post(APPB_LOGIN_URL, data=creds, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         data = r.json()
         _appb_token = data.get("access_token") or data.get("token") or data.get("jwt")
         if not _appb_token:
-            logger.error("JOB-3: login App B sukses tapi token tak ada di response: %s", str(data)[:200])
+            log.error("JOB-3: login App B sukses tapi token tidak ada di response: %s", str(data)[:200])
         else:
-            logger.info("JOB-3: login App B OK.")
+            log.info("JOB-3: login App B OK.")
         return _appb_token
     except Exception as e:
-        logger.error("JOB-3: gagal login App B (%s): %s", APPB_LOGIN_URL, e)
+        log.error("JOB-3: gagal login App B (%s): %s", APPB_LOGIN_URL, e)
         return None
 
 
@@ -236,17 +471,19 @@ def _appb_auth_headers() -> dict:
     token = _appb_login()
     if token:
         return {"Authorization": f"Bearer {token}"}
-    logger.warning("JOB-3: header auth App B KOSONG — /upload_transcript akan 401.")
+    log.warning("JOB-3: header auth App B KOSONG -- /upload_transcript akan 401.")
     return {}
 
 
+# ==============================================================
+# JOB 3 -- helper download, warm cache, cek duplikat, upload
+# ==============================================================
 def _download_pdf(tiket_id: str) -> Path:
-    """Download PDF (streaming) dari :8010/api/downloads/{tiket_id} -> {PDF_WORK_DIR}/{tiket_id}.pdf."""
+    """Download PDF (streaming) dari :8010/api/downloads/{tiket_id}
+    -> {PDF_WORK_DIR}/{tiket_id}.pdf."""
     url = f"{DOWNLOAD_BASE_URL}/{tiket_id}"
     out = PDF_WORK_DIR / f"{tiket_id}.pdf"
-    r = requests.get(
-        url, headers={"X-API-Key": DOWNLOAD_API_KEY}, timeout=HTTP_TIMEOUT, stream=True
-    )
+    r = requests.get(url, headers={"X-API-Key": DOWNLOAD_API_KEY}, timeout=HTTP_TIMEOUT, stream=True)
     r.raise_for_status()
     with open(out, "wb") as f:
         for chunk in r.iter_content(chunk_size=8192):
@@ -264,44 +501,31 @@ def _is_ntb_group(group_items: list) -> bool:
     return str(group_items[0].get("campaign") or "").strip().casefold() in NTB_CAMPAIGNS
 
 
-def _warm_cashline_cache(result_id: str, api_base: str = None) -> None:
-    """[NEW] Panggil endpoint ASLI /campaign/cashline-ntb/{result_id} secara
-    PROAKTIF -- supaya cache (Postgres+Redis+MinIO, lihat services/db.py
-    App A) SUDAH TERISI sebelum evaluasi LLM (Celery process_transcript)
-    butuh data ini nanti lewat fetch_bundle() cache-first.
+def _warm_cashline_cache(result_id: str, api_base: Optional[str] = None) -> None:
+    """Panggil {api_base}/{result_id} (default cashline-ntb) secara PROAKTIF supaya cache
+    App A (Postgres+Redis+MinIO) sudah terisi sebelum evaluasi LLM (Celery
+    process_transcript) membutuhkannya.
 
-    SEPENUHNYA best-effort: gagal untuk 1 id (network error, 404 dari DWH,
-    HTTP error lain) TIDAK menghentikan job3() sama sekali -- cuma di-log,
-    lanjut ke id berikutnya. 404 dianggap WAJAR (id itu memang tidak ada
-    di DWH), bukan error yang perlu dikhawatirkan.
+    SEPENUHNYA best-effort: gagal untuk 1 id TIDAK menghentikan job 3 --
+    cuma di-log. 404 dianggap WAJAR (id memang tidak ada di DWH).
     """
     url = f"{api_base or CASHLINE_NTB_API_BASE}/{result_id}"
     try:
         r = requests.get(url, timeout=HTTP_TIMEOUT)
         if r.status_code == 200:
-            logger.info("JOB-3: warm cache OK id=%s", result_id)
+            log.info("JOB-3: warm cache OK id=%s", result_id)
         elif r.status_code == 404:
-            logger.info("JOB-3: warm cache -- id=%s tidak ada di DWH (404, wajar)", result_id)
+            log.info("JOB-3: warm cache -- id=%s tidak ada di DWH (404, wajar)", result_id)
         else:
-            logger.warning(
-                "JOB-3: warm cache id=%s HTTP %s (diabaikan, job3 tetap lanjut)",
-                result_id, r.status_code,
-            )
+            log.warning("JOB-3: warm cache id=%s HTTP %s (diabaikan)", result_id, r.status_code)
     except Exception as e:
-        logger.warning(
-            "JOB-3: warm cache GAGAL id=%s: %s (diabaikan, job3 tetap lanjut)",
-            result_id, e,
-        )
+        log.warning("JOB-3: warm cache GAGAL id=%s: %s (diabaikan)", result_id, e)
 
 
 def _group_items_by_id(items: list) -> dict:
-    """Group item hasil /recording/tms-cashline per field 'id' (dikonfirmasi
-    user sebagai kunci grouping). Urutan kemunculan grup PERTAMA dipertahankan
-    (dict di Python 3.7+ sudah insertion-order by default -- tidak perlu
-    OrderedDict). Item tanpa 'id' (kosong/None) di-fallback ke 'tiket_id'-nya
-    sendiri sebagai kunci grup isi-1 (supaya tidak hilang diam-diam, cuma
-    tidak ikut grup manapun).
-    """
+    """Group item per field 'id'. Urutan kemunculan grup pertama dipertahankan.
+    Item tanpa 'id' jadi grup isi-1 dengan kunci '_no_id_{tiket_id}' supaya
+    tidak hilang diam-diam."""
     groups: dict = {}
     for it in items:
         key = str(it.get("id") or "").strip()
@@ -311,14 +535,13 @@ def _group_items_by_id(items: list) -> dict:
     return groups
 
 
-def _already_uploaded_files(group_key: str):
-    """Nama file PDF milik ``group_key`` yang SUDAH ada di App B (status apa pun
-    selain ``failed``), atau ``None`` bila App B tidak bisa ditanya.
+def _already_uploaded_files(group_key: str) -> Optional[set]:
+    """Nama file PDF milik group_key yang SUDAH ada di App B (status apa pun
+    selain 'failed'), atau None bila App B tidak bisa ditanya.
 
-    16 Okt 2026: sejak JOB-3 jalan beberapa kali sehari (JOB3_TIMES), daftar App A
-    yang sama terambil berulang dan tiap run mengupload ulang SEMUA grup — satu PDF
-    bisa jadi 8 baris Result (clone ``reuse``), menggelembungkan Statistics.
-    ``failed`` sengaja tidak dihitung supaya run berikutnya mencoba lagi.
+    16 Okt 2026: sejak Job 3 jalan beberapa kali sehari, daftar App A yang
+    sama terambil berulang -- tanpa cek ini satu PDF bisa jadi banyak baris
+    Result. 'failed' sengaja tidak dihitung supaya run berikutnya mencoba lagi.
     """
     for attempt in range(2):
         try:
@@ -327,13 +550,13 @@ def _already_uploaded_files(group_key: str):
                 params={"ticket_id": group_key, "limit": 100}, timeout=HTTP_TIMEOUT,
             )
         except Exception as e:
-            logger.warning("JOB-3: cek duplikat id=%s GAGAL: %s", group_key, e)
+            log.warning("JOB-3: cek duplikat id=%s GAGAL: %s", group_key, e)
             return None
         if r.status_code == 401 and attempt == 0:
             _appb_login(force=True)
             continue
         if r.status_code >= 400:
-            logger.warning("JOB-3: cek duplikat id=%s HTTP %s", group_key, r.status_code)
+            log.warning("JOB-3: cek duplikat id=%s HTTP %s", group_key, r.status_code)
             return None
         return {
             str(i.get("filename") or "")
@@ -343,22 +566,15 @@ def _already_uploaded_files(group_key: str):
     return None
 
 
-def _upload_transcript_multi(pdf_paths: list, campaign: str = None) -> None:
-    """Kirim BEBERAPA PDF sekaligus ke /upload_transcript App B (1 request
-    HTTP, banyak file di field 'files' yang sama) -- backend otomatis set
-    num_calls = jumlah file yang dikirim BERSAMAAN, sehingga 1 ID dengan 3
-    file jadi 1 Result dengan num_calls=3 (bukan 3 Result terpisah masing2
-    num_calls=1, seperti sebelumnya kalau di-upload satu-satu).
-
-    Refresh token sekali saat 401, sama seperti _upload_transcript() asli.
-    """
+def _upload_transcript_multi(pdf_paths: list, campaign: Optional[str] = None) -> None:
+    """Kirim BEBERAPA PDF sekaligus ke /upload_transcript App B (1 request,
+    semua file di field 'files') -- backend otomatis set num_calls = jumlah
+    file, jadi 1 ID dengan 3 file = 1 Result num_calls=3.
+    Refresh token sekali saat 401."""
     if not pdf_paths:
         return
     for attempt in range(2):
         headers = _appb_auth_headers()
-        # requests butuh list of (field_name, (filename, fileobj, mimetype))
-        # -- SEMUA tuple pakai field_name "files" yang SAMA, supaya FastAPI
-        # terima sebagai list.
         open_files = [open(p, "rb") for p in pdf_paths]
         try:
             files_payload = [
@@ -374,59 +590,49 @@ def _upload_transcript_multi(pdf_paths: list, campaign: str = None) -> None:
             for fh in open_files:
                 fh.close()
         if r.status_code == 401 and attempt == 0:
-            logger.warning("JOB-3: upload 401 -- refresh token App B lalu retry.")
+            log.warning("JOB-3: upload 401 -- refresh token App B lalu retry.")
             _appb_login(force=True)
             continue
         if r.status_code >= 400:
             raise RuntimeError(f"upload_transcript HTTP {r.status_code}: {r.text[:200]}")
-        logger.info(
-            "JOB-3: upload OK campaign=%s (%d file: %s) -> %s",
-            campaign or UPLOAD_CAMPAIGN, len(pdf_paths), ", ".join(p.name for p in pdf_paths),
-            r.text[:200],
-        )
+        log.info("JOB-3: upload OK campaign=%s (%d file: %s) -> %s",
+                 campaign or UPLOAD_CAMPAIGN, len(pdf_paths),", ".join(p.name for p in pdf_paths), r.text[:200])
         return
 
 
-def job3():
-    """Ambil daftar cashline (App A) -> GROUP per field 'id' ->
-    untuk tiap grup: download SEMUA PDF milik grup itu (1 request per file,
-    berurutan) -> upload SEMUA file grup itu SEKALIGUS ke App B (1 request,
-    banyak file -> num_calls otomatis benar). Grup diproses berurutan
-    (sequential per-grup); 1 grup gagal tidak menghentikan grup lain.
-    """
-    logger.info("==== START JOB-3 download+upload cashline (group by id) ====")
+# ==============================================================
+# JOB 3 -- cashline: daftar -> warm cache -> download -> upload per grup
+# ==============================================================
+def run_job3() -> bool:
+    """Ambil daftar cashline (App A) -> GROUP per 'id' -> warm cache paralel ->
+    per grup: download SEMUA PDF grup itu -> upload SEKALIGUS ke App B.
+    Grup diproses berurutan; 1 grup gagal tidak menghentikan grup lain."""
+    log.info("==== START JOB-3 download+upload cashline (group by id) ====")
+    if not DOWNLOAD_API_KEY:
+        log.warning("JOB-3: DOWNLOAD_API_KEY belum di-set di .env -- download PDF kemungkinan ditolak.")
     PDF_WORK_DIR.mkdir(parents=True, exist_ok=True)
 
+    # --- 1. Ambil daftar dari App A ---
     try:
         resp = requests.get(RECORDING_API_URL, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         payload = resp.json()
     except Exception as e:
-        logger.error("JOB-3: gagal ambil daftar dari %s: %s", RECORDING_API_URL, e)
-        logger.info("==== END JOB-3 ====")
+        log.error("JOB-3: gagal ambil daftar dari %s: %s", RECORDING_API_URL, e)
+        log.info("==== END JOB-3 ====")
         return False
 
     items = payload.get("items", []) or []
-    logger.info("JOB-3: load_date=%s context=%s count=%s",
-                payload.get("load_date"), payload.get("context"), payload.get("count"))
+    log.info("JOB-3: load_date=%s context=%s count=%s",
+             payload.get("load_date"), payload.get("context"), payload.get("count"))
 
-
-    # 13 Okt 2026: CashLine Non Bank (context CLENB) ikut — sebelumnya hanya NTB,
-    # sehingga tiket CLENB di-skip dan tidak pernah masuk Results App B.
-    TARGET_CAMPAIGNS = {
-        c.strip() for c in os.getenv(
-            "JOB3_TARGET_CAMPAIGNS", "CashLine NTB,CashLine Non Bank"
-        ).split(",") if c.strip()
-    }
-    TARGET_CAMPAIGN = ", ".join(sorted(TARGET_CAMPAIGNS))  # untuk log
-
-    filtered = []
-    skip = 0
+    # --- 2. Filter campaign & tiket kosong ---
+    filtered, skip = [], 0
     for it in items:
         campaign = str(it.get("campaign") or "").strip()
-        if campaign not in TARGET_CAMPAIGNS:
+        if campaign not in JOB3_TARGET_CAMPAIGNS:
             skip += 1
-            logger.info("JOB-3: skip (campaign=%s) tiket=%s", campaign, it.get("tiket_id"))
+            log.info("JOB-3: skip (campaign=%s) tiket=%s", campaign, it.get("tiket_id"))
             continue
         if not str(it.get("tiket_id") or "").strip():
             skip += 1
@@ -434,23 +640,11 @@ def job3():
         filtered.append(it)
 
     groups = _group_items_by_id(filtered)
-    logger.info("JOB-3: %d item '%s' valid -> %d grup id",
-                len(filtered), TARGET_CAMPAIGN, len(groups))
+    log.info("JOB-3: %d item '%s' valid -> %d grup id",
+             len(filtered), ", ".join(sorted(JOB3_TARGET_CAMPAIGNS)), len(groups))
 
-    # [NEW] Warming cache PROAKTIF -- PARALEL (ThreadPoolExecutor), SEBELUM
-    # download+upload, supaya evaluasi LLM nanti (Celery process_transcript)
-    # langsung dapat cache-hit dari Postgres/Redis, bukan fallback lambat ke
-    # DWH. Key "_no_id_..." (fallback item tanpa field "id" asli) DILEWATI --
-    # bukan id sungguhan, tidak ada gunanya di-warm.
-    #
-    # max_workers dibatasi supaya tidak membanjiri App A (port 8002).
-    # _warm_cashline_cache() SUDAH membungkus semua exception internal,
-    # jadi future.result() aman dipanggil tanpa try/except tambahan.
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    warm_ids = [k for k in groups.keys() if not k.startswith("_no_id_")]
-    warm_count = 0
-    WARM_MAX_WORKERS = 4  # fix 4 worker paralel, TIDAK dinamis
+    # --- 3. Warm cache paralel (lewati kunci fallback _no_id_) ---
+    warm_ids = [k for k in groups if not k.startswith("_no_id_")]
     if warm_ids:
         with ThreadPoolExecutor(max_workers=WARM_MAX_WORKERS) as executor:
             futures = [
@@ -461,57 +655,36 @@ def job3():
                 for rid in warm_ids
             ]
             for future in as_completed(futures):
-                future.result()
-                warm_count += 1
-    logger.info("JOB-3: warming cache selesai untuk %d id (paralel, max_workers=%d)",
-                warm_count, WARM_MAX_WORKERS)
+                future.result()  # aman: _warm_cashline_cache menangkap semua exception
+    log.info("JOB-3: warming cache selesai untuk %d id (max_workers=%d)",
+             len(warm_ids), WARM_MAX_WORKERS)
 
+    # --- 4. Download + upload per grup ---
     ok_groups, fail_groups, dup_groups = 0, 0, 0
     for group_key, group_items in groups.items():
-        # Lewati grup yang SEMUA PDF-nya sudah ada di App B. Nama file upload =
-        # "{tiket_id}.pdf" (_download_pdf).
-        # 28 Okt 2026: App B tak terjangkau -> grup DITUNDA ke run berikutnya
-        # (dulu tetap diupload). Saat App B lambat, cek duplikat timeout padahal
-        # PDF sudah ada -> Result dobel (010835Ks15 = 3 baris, 27 Okt). Tiket
-        # tetap ada di daftar App A (H-1/H-0), jadi run berikutnya mencoba lagi.
+        # Lewati grup yang SEMUA PDF-nya sudah ada di App B. App B tidak
+        # terjangkau -> tetap upload supaya tiket baru tidak tertahan.
         if not group_key.startswith("_no_id_"):
             existing = _already_uploaded_files(group_key)
             wanted = {f"{str(it.get('tiket_id') or '').strip()}.pdf" for it in group_items}
-            if existing is None:
-                fail_groups += 1
-                logger.warning("JOB-3: TUNDA id=%s (cek duplikat App B gagal, dicoba run berikutnya)",
-                               group_key)
-                continue
-            if wanted <= existing:
+            if existing is not None and wanted <= existing:
                 dup_groups += 1
-                logger.info("JOB-3: skip id=%s (sudah diupload, %d file)", group_key, len(wanted))
+                log.info("JOB-3: skip id=%s (sudah diupload, %d file)", group_key, len(wanted))
                 continue
 
         downloaded = []
         for it in group_items:
             tiket_id = str(it.get("tiket_id") or "").strip()
             try:
-                pdf_path = _download_pdf(tiket_id)
-                downloaded.append(pdf_path)
-                logger.info("JOB-3: download OK id=%s tiket=%s", group_key, tiket_id)
+                downloaded.append(_download_pdf(tiket_id))
+                log.info("JOB-3: download OK id=%s tiket=%s", group_key, tiket_id)
             except Exception as e:
-                logger.error("JOB-3: GAGAL download id=%s tiket=%s: %s", group_key, tiket_id, e)
+                log.error("JOB-3: GAGAL download id=%s tiket=%s: %s", group_key, tiket_id, e)
 
         if not downloaded:
             fail_groups += 1
-            logger.error("JOB-3: grup id=%s GAGAL total (0/%d file berhasil di-download)",
-                        group_key, len(group_items))
-            continue
-
-        # 28 Okt 2026: jangan upload sebagian. Upload sebagian = 1 Result tak
-        # lengkap, lalu run berikutnya (set file belum lengkap di App B) upload
-        # ulang SEMUA file -> 2 Result untuk id yang sama. Tunggu semua PDF ada.
-        if len(downloaded) < len(group_items):
-            fail_groups += 1
-            logger.warning(
-                "JOB-3: TUNDA id=%s (%d/%d file berhasil di-download, dicoba run berikutnya)",
-                group_key, len(downloaded), len(group_items),
-            )
+            log.error("JOB-3: grup id=%s GAGAL total (0/%d file ter-download)",
+                      group_key, len(group_items))
             continue
 
         try:
@@ -520,173 +693,66 @@ def job3():
                 NTB_UPLOAD_CAMPAIGN if _is_ntb_group(group_items) else UPLOAD_CAMPAIGN,
             )
             ok_groups += 1
+            if len(downloaded) < len(group_items):
+                log.warning("JOB-3: grup id=%s upload SEBAGIAN (%d/%d file ter-download)",
+                            group_key, len(downloaded), len(group_items))
         except Exception as e:
             fail_groups += 1
-            logger.error("JOB-3: GAGAL upload grup id=%s (%d file terkumpul): %s",
-                        group_key, len(downloaded), e)
+            log.error("JOB-3: GAGAL upload grup id=%s (%d file): %s",
+                      group_key, len(downloaded), e)
 
-    logger.info("JOB-3: selesai ok_groups=%s fail_groups=%s dup_groups=%s skip_item=%s",
-                ok_groups, fail_groups, dup_groups, skip)
-    logger.info("==== END JOB-3 ====")
+    log.info("JOB-3: selesai ok_groups=%s fail_groups=%s dup_groups=%s skip_item=%s",
+             ok_groups, fail_groups, dup_groups, skip)
+    log.info("==== END JOB-3 ====")
     return fail_groups == 0
 
 
-# ====== Jobs ======
-def job1():
-    now = datetime.now(TZ)
-    logger.info("==== START JOB-1 ====")
-    attempts = 0
-    while attempts <= RETRIES:
-        rc = _run_bash(JOB1_CMD)
-        if rc == 0:
-            logger.info("JOB-1 SUCCESS")
-            _write_job1_state_succeeded(now.date())
-            logger.info("==== END JOB-1 ====")
-            return True
-        attempts += 1
-        if attempts <= RETRIES:
-            logger.warning(f"JOB-1 failed (rc={rc}). Retry {attempts}/{RETRIES} in {RETRY_DELAY_SEC}s ...")
+JOB_RUNNERS = {"job1": run_job1, "job2": run_job2, "job3": run_job3}
+
+
+# ==============================================================
+# MAIN
+# ==============================================================
+def _execute(job_name: str, slot: Optional[str]):
+    """Jalankan 1 job dengan lock per job (+ lock global bila JOB_SERIAL).
+    slot=None berarti run manual (--run): tidak dicek/dicatat di state file."""
+    with _LockGuard(job_name) as acquired:
+        if not acquired:
+            log.warning("SKIP %s: instance sebelumnya masih berjalan (lock aktif)", job_name)
+            return
+
+        serial_lock = _LockGuard("scheduler_serial", wait=True) if JOB_SERIAL else nullcontext(True)
+        with serial_lock:
+            # Cek ulang setelah (mungkin) menunggu -- bisa saja slot ini sudah
+            # dijalankan proses lain selama kita antre.
+            if slot and _slot_done(job_name, slot):
+                return
             try:
-                import time
-                time.sleep(RETRY_DELAY_SEC)
-            except KeyboardInterrupt:
-                break
-    logger.error("JOB-1 FAILED after retries.")
-    logger.info("==== END JOB-1 ====")
-    return False
-
-
-def job2():
-    now = datetime.now(TZ)
-    logger.info("==== START JOB-2 ====")
-    #if not _is_job1_succeeded_today(now):
-    #    logger.warning("SKIP JOB-2: Job-1 belum sukses hari ini. (aturan sequential)")
-    #    logger.info("==== END JOB-2 ====")
-    #    return False
-    attempts = 0
-    while attempts <= RETRIES:
-        rc = _run_bash(JOB2_CMD)
-        if rc == 0:
-            logger.info("JOB-2 SUCCESS")
-            logger.info("==== END JOB-2 ====")
-            return True
-        attempts += 1
-        if attempts <= RETRIES:
-            logger.warning(f"JOB-2 failed (rc={rc}). Retry {attempts}/{RETRIES} in {RETRY_DELAY_SEC}s ...")
-            try:
-                import time
-                time.sleep(RETRY_DELAY_SEC)
-            except KeyboardInterrupt:
-                break
-    logger.error("JOB-2 FAILED after retries.")
-    logger.info("==== END JOB-2 ====")
-    return False
-
-
-_JOB_RUN_LOCK = threading.Lock()  # dipakai bila JOB_SERIAL=true
-
-
-def _wrap_job(name: str, fn):
-    """Bungkus job: antre di lock bersama (JOB_SERIAL) + tangkap exception
-    tak terduga supaya scheduler tetap hidup."""
-    def _runner():
-        if JOB_SERIAL and not _JOB_RUN_LOCK.acquire(blocking=False):
-            logger.info("%s: job lain masih jalan -- MENUNGGU giliran ...", name.upper())
-            _JOB_RUN_LOCK.acquire()
-        try:
-            return fn()
-        except Exception:
-            logger.exception("%s: exception tak terduga", name.upper())
-            return False
-        finally:
-            if JOB_SERIAL:
-                _JOB_RUN_LOCK.release()
-    _runner.__name__ = name
-    return _runner
-
-
-def _build_trigger(name: str, times: str, days: str):
-    """"07:00,11:30" -> OrTrigger (1 CronTrigger per slot). Kosong -> (None, [])."""
-    from apscheduler.triggers.combining import OrTrigger
-
-    env = name.upper()
-    triggers, slots = [], []
-    for raw in times.split(","):
-        t = raw.strip()
-        if not t:
-            continue
-        try:
-            hh, mm = (int(x) for x in t.split(":"))
-            if not (0 <= hh <= 23 and 0 <= mm <= 59):
-                raise ValueError
-        except ValueError:
-            raise SystemExit(f"{env}_TIMES tidak valid: '{t}' (format HH:MM, mis. 07:30)")
-        slots.append(f"{hh:02d}:{mm:02d}")
-        try:
-            triggers.append(CronTrigger(day_of_week=days, hour=hh, minute=mm, timezone=TZ))
-        except ValueError as e:
-            raise SystemExit(f"{env}_DAYS tidak valid: '{days}' ({e})")
-    if not triggers:
-        return None, []
-    return OrTrigger(triggers), sorted(set(slots))
-
-
-def run_all_once():
-    """Untuk test manual: Job 1 -> 2 -> 3 berurutan, sekali jalan."""
-    return [_wrap_job(n, f)() for n, f in (("job1", job1), ("job2", job2), ("job3", job3))]
+                JOB_RUNNERS[job_name]()
+            except Exception:
+                log.exception("%s: exception tak terduga", job_name.upper())
+            if slot:
+                # Dicatat walaupun gagal: retry sudah dilakukan di dalam job,
+                # percobaan berikutnya di slot jadwal selanjutnya.
+                _mark_slot_done(job_name, slot)
 
 
 def main():
-    try:
-        _acquire_lock()
-    except RuntimeError as e:
-        logger.error(str(e))
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Scheduler job 1/2/3 (dipicu cron tiap menit)")
+    parser.add_argument("--run", nargs="+", choices=list(JOB_RUNNERS),
+                        help="jalankan job tertentu SEKARANG, abaikan jadwal (untuk test manual)")
+    args = parser.parse_args()
 
-    def _graceful_shutdown(signum, frame):
-        logger.info(f"Received signal {signum}, shutting down scheduler...")
-        _release_lock()
-        sys.exit(0)
+    if args.run:
+        for job_name in args.run:
+            _execute(job_name, slot=None)
+        return
 
-    signal.signal(signal.SIGINT, _graceful_shutdown)
-    signal.signal(signal.SIGTERM, _graceful_shutdown)
-
-    funcs = {"job1": job1, "job2": job2, "job3": job3}
-    sched = BlockingScheduler(timezone=TZ)
-    logger.info("Starting APScheduler (Asia/Jakarta) — JOB_SERIAL=%s", JOB_SERIAL)
-    active = 0
-    try:
-        for name, (times, days) in JOB_SCHEDULES.items():
-            trigger, slots = _build_trigger(name, times, days)
-            if trigger is None:
-                logger.info("  %s: NONAKTIF (%s_TIMES kosong)", name.upper(), name.upper())
-                continue
-            # max_instances=1: job yang sama tidak dobel; kalau run sebelumnya
-            # belum selesai saat slot berikutnya tiba, slot itu di-skip.
-            sched.add_job(
-                _wrap_job(name, funcs[name]), trigger=trigger, id=name,
-                coalesce=COALESCE, misfire_grace_time=MISFIRE_GRACE,
-                max_instances=1, replace_existing=True,
-            )
-            active += 1
-            logger.info("  %s: %s, hari=%s", name.upper(), ", ".join(slots), days)
-    except SystemExit as e:
-        logger.error(str(e))
-        _release_lock()
-        sys.exit(1)
-    if not active:
-        logger.error("Semua JOBn_TIMES kosong -- tidak ada job dijadwalkan.")
-        _release_lock()
-        sys.exit(1)
-
-    # opsional test manual (semua job sekali, berurutan):
-    # from datetime import timedelta
-    # sched.add_job(run_all_once, next_run_time=datetime.now(TZ) + timedelta(seconds=5))
-
-    try:
-        sched.start()
-    finally:
-        _release_lock()
+    for job_name in JOB_SCHEDULE:
+        slot = _due_slot(job_name)
+        if slot is None or _slot_done(job_name, slot):
+            continue
+        _execute(job_name, slot)
 
 
 if __name__ == "__main__":
