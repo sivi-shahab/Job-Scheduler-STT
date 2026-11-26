@@ -16,8 +16,7 @@ ENV SCHEDULER_LOG_DIR=/app/logs \
     PDF_WORK_DIR=/app/tms_pdf \
     PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PATH="/pythonlibs/.venv/bin:$PATH"
+    PYTHONDONTWRITEBYTECODE=1
 
 # Install system packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -28,11 +27,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     telnet \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user & directories
+# Create non-root user, directories & virtualenv
 RUN useradd -m -u 101 appuser \
     && mkdir -p /pythonlibs /app/logs/rec_convert_flow /app/logs/state /app/logs/lock /app/tms_pdf \
     && python -m venv /pythonlibs/.venv \
     && chown -R appuser:appuser /pythonlibs /app
+
+# Aktifkan virtualenv untuk semua perintah berikutnya (pip, python, dan subprocess)
+ENV VIRTUAL_ENV=/pythonlibs/.venv \
+    PATH="/pythonlibs/.venv/bin:$PATH"
 
 WORKDIR /app
 
@@ -58,4 +61,4 @@ ENV http_proxy= \
     HTTPS_PROXY= \
     NO_PROXY=localhost,127.0.0.1,.bankmega.com
 
-CMD ["python", "scheduler_jobs.py"]
+CMD ["/pythonlibs/.venv/bin/python", "scheduler_jobs.py"]
