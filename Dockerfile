@@ -10,10 +10,10 @@ ENV NO_PROXY=localhost,127.0.0.1,.bankmega.com
 
 # Environment default
 # Path yang bisa ditulis appuser (default di kode: /home/sys-adm, tidak ada di image)
-ENV SCHEDULER_LOG_DIR=/app/logs
-ENV JOB2_LOG_DIR=/app/logs/rec_convert_flow
-ENV STATE_FILE=/app/logs/.job1_success_date
-ENV PDF_WORK_DIR=/app/tms_pdf
+# ENV SCHEDULER_LOG_DIR=/app/logs
+# ENV JOB2_LOG_DIR=/app/logs/rec_convert_flow
+# ENV STATE_FILE=/app/logs/.job1_success_date
+# ENV PDF_WORK_DIR=/app/tms_pdf
 ENV PYTHONPATH=/pythonlibs
 ENV PYTHONUNBUFFERED=1 
 ENV PYTHONDONTWRITEBYTECODE=1
