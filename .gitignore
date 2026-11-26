@@ -1,8 +1,16 @@
 patch_job3_cache_warming.py
 scheduler_jobs_09072026.py
+scheduler_jobs_14102026.py
 scheduler_jobs_15072026.py
+scheduler_jobs_16102026.py
+scheduler_jobs_28102026.py
+scheduler_jobs_backup.py
+test_job4_job5_juni.py
+.env.backup
 process_recording_22092026.py
 job5_collection.py
+job3_cashline.py
+refresh_recording_tms_api_old.py
 scheduler_jobs_with_collection.py
 process_recording_collection.py
 sudo
