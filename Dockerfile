@@ -47,7 +47,6 @@ COPY --chown=appuser:appuser refresh_recording_tms_api.py .
 COPY --chown=appuser:appuser process_recording.py . 
 COPY --chown=appuser:appuser env_config.py .
 COPY --chown=appuser:appuser scheduler_jobs.py .
-COPY --chown=appuser:appuser job3_cashline.py .
 COPY --chown=appuser:appuser requirements.txt .
 
 # Define user
