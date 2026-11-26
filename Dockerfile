@@ -27,25 +27,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     telnet \
     && rm -rf /var/lib/apt/lists/*
 
-# Create non-root user, directories & virtualenv
-RUN useradd -m -u 101 appuser \
-    && mkdir -p /pythonlibs /app/logs/rec_convert_flow /app/logs/state /app/logs/lock /app/tms_pdf \
-    && python -m venv /pythonlibs/.venv \
-    && chown -R appuser:appuser /pythonlibs /app
+# Install dependencies langsung ke global Python (root) supaya semua user & /bin/sh bisa akses
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
 
-# Aktifkan virtualenv untuk semua perintah berikutnya (pip, python, dan subprocess)
-ENV VIRTUAL_ENV=/pythonlibs/.venv \
-    PATH="/pythonlibs/.venv/bin:$PATH"
+# Create non-root user, directories & symlink kompatibilitas .venv
+RUN useradd -m -u 101 appuser \
+    && mkdir -p /pythonlibs/.venv/bin /app/logs/rec_convert_flow /app/logs/state /app/logs/lock /app/tms_pdf \
+    && ln -sf /usr/local/bin/python /pythonlibs/.venv/bin/python \
+    && ln -sf /usr/local/bin/pip /pythonlibs/.venv/bin/pip \
+    && chown -R appuser:appuser /pythonlibs /app
 
 WORKDIR /app
 
-# Copy dependency list first (untuk Docker layer caching saat build)
-COPY --chown=appuser:appuser requirements.txt .
-
 USER appuser
-
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
 
 # Copy source code
 COPY --chown=appuser:appuser refresh_recording_tms_api.py .
@@ -61,4 +58,4 @@ ENV http_proxy= \
     HTTPS_PROXY= \
     NO_PROXY=localhost,127.0.0.1,.bankmega.com
 
-CMD ["/pythonlibs/.venv/bin/python", "scheduler_jobs.py"]
+CMD ["python", "scheduler_jobs.py"]
