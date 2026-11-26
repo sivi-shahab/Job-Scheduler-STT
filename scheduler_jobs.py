@@ -320,7 +320,8 @@ class _LockGuard:
 def _run_bash(cmd: str) -> int:
     """Jalankan command shell, stream output baris per baris ke log.
     Dibatasi JOB_TIMEOUT_SEC lewat `timeout` (exit code 124 = kena timeout)."""
-    log.info("RUN: %s", cmd)
+    log.info("RUN: %s (timeout=%ds)", cmd, JOB_TIMEOUT_SEC)
+    t0 = time.monotonic()
     proc = subprocess.Popen(
         ["timeout", str(JOB_TIMEOUT_SEC), "bash", "-lc", cmd],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -332,12 +333,13 @@ def _run_bash(cmd: str) -> int:
     proc.wait()
     if proc.returncode == 124:
         log.error("Command kena TIMEOUT (%ds)", JOB_TIMEOUT_SEC)
-    log.info("EXIT CODE: %s", proc.returncode)
+    log.info("EXIT CODE: %s (durasi=%.1fs)", proc.returncode, time.monotonic() - t0)
     return proc.returncode
 
 
 def _run_with_retry(label: str, cmd: str) -> bool:
     for attempt in range(RETRIES + 1):
+        log.info("%s: percobaan %d/%d", label, attempt + 1, RETRIES + 1)
         rc = _run_bash(cmd)
         if rc == 0:
             return True
@@ -431,6 +433,8 @@ def _download_pdf(tiket_id: str) -> Path:
     -> {PDF_WORK_DIR}/{tiket_id}.pdf."""
     url = f"{DOWNLOAD_BASE_URL}/{tiket_id}"
     out = PDF_WORK_DIR / f"{tiket_id}.pdf"
+    log.info("JOB-3: download mulai tiket=%s", tiket_id)
+    t0 = time.monotonic()
     r = requests.get(url, headers={"X-API-Key": DOWNLOAD_API_KEY}, timeout=HTTP_TIMEOUT, stream=True)
     r.raise_for_status()
     with open(out, "wb") as f:
@@ -439,6 +443,8 @@ def _download_pdf(tiket_id: str) -> Path:
                 f.write(chunk)
     if out.stat().st_size == 0:
         raise RuntimeError(f"PDF kosong untuk tiket {tiket_id}")
+    log.info("JOB-3: download selesai tiket=%s size=%d bytes durasi=%.1fs -> %s",
+             tiket_id, out.stat().st_size, time.monotonic() - t0, out)
     return out
 
 
@@ -524,6 +530,10 @@ def _upload_transcript_multi(pdf_paths: list, campaign: Optional[str] = None) ->
     for attempt in range(2):
         headers = _appb_auth_headers()
         open_files = [open(p, "rb") for p in pdf_paths]
+        log.info("JOB-3: upload mulai campaign=%s (%d file, %d bytes) percobaan %d/2",
+                 campaign or UPLOAD_CAMPAIGN, len(pdf_paths),
+                 sum(p.stat().st_size for p in pdf_paths), attempt + 1)
+        t0 = time.monotonic()
         try:
             files_payload = [
                 ("files", (p.name, fh, "application/pdf"))
@@ -537,6 +547,8 @@ def _upload_transcript_multi(pdf_paths: list, campaign: Optional[str] = None) ->
         finally:
             for fh in open_files:
                 fh.close()
+        log.info("JOB-3: upload response HTTP %s durasi=%.1fs",
+                 r.status_code, time.monotonic() - t0)
         if r.status_code == 401 and attempt == 0:
             log.warning("JOB-3: upload 401 -- refresh token App B lalu retry.")
             _appb_login(force=True)
@@ -561,6 +573,8 @@ def run_job3() -> bool:
     PDF_WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     # --- 1. Ambil daftar dari App A ---
+    log.info("JOB-3: [1/4] ambil daftar dari %s", RECORDING_API_URL)
+    t0 = time.monotonic()
     try:
         resp = requests.get(RECORDING_API_URL, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
@@ -573,8 +587,11 @@ def run_job3() -> bool:
     items = payload.get("items", []) or []
     log.info("JOB-3: load_date=%s context=%s count=%s",
              payload.get("load_date"), payload.get("context"), payload.get("count"))
+    log.info("JOB-3: [1/4] daftar diterima: %d item, durasi=%.1fs",
+             len(items), time.monotonic() - t0)
 
     # --- 2. Filter campaign & tiket kosong ---
+    log.info("JOB-3: [2/4] filter campaign & tiket kosong")
     filtered, skip = [], 0
     for it in items:
         campaign = str(it.get("campaign") or "").strip()
@@ -584,6 +601,7 @@ def run_job3() -> bool:
             continue
         if not str(it.get("tiket_id") or "").strip():
             skip += 1
+            log.info("JOB-3: skip (tiket_id kosong) id=%s campaign=%s", it.get("id"), campaign)
             continue
         filtered.append(it)
 
@@ -593,6 +611,8 @@ def run_job3() -> bool:
 
     # --- 3. Warm cache paralel (lewati kunci fallback _no_id_) ---
     warm_ids = [k for k in groups if not k.startswith("_no_id_")]
+    log.info("JOB-3: [3/4] warming cache untuk %d id", len(warm_ids))
+    t0 = time.monotonic()
     if warm_ids:
         with ThreadPoolExecutor(max_workers=WARM_MAX_WORKERS) as executor:
             futures = [
@@ -604,17 +624,25 @@ def run_job3() -> bool:
             ]
             for future in as_completed(futures):
                 future.result()  # aman: _warm_cashline_cache menangkap semua exception
-    log.info("JOB-3: warming cache selesai untuk %d id (max_workers=%d)",
-             len(warm_ids), WARM_MAX_WORKERS)
+    log.info("JOB-3: warming cache selesai untuk %d id (max_workers=%d) durasi=%.1fs",
+             len(warm_ids), WARM_MAX_WORKERS, time.monotonic() - t0)
 
     # --- 4. Download + upload per grup ---
     ok_groups, fail_groups, dup_groups = 0, 0, 0
-    for group_key, group_items in groups.items():
+    log.info("JOB-3: [4/4] download + upload %d grup", len(groups))
+    for group_no, (group_key, group_items) in enumerate(groups.items(), 1):
+        log.info("JOB-3: grup %d/%d id=%s (%d item) mulai",
+                 group_no, len(groups), group_key, len(group_items))
         # Lewati grup yang SEMUA PDF-nya sudah ada di App B. App B tidak
         # terjangkau -> tetap upload supaya tiket baru tidak tertahan.
         if not group_key.startswith("_no_id_"):
             existing = _already_uploaded_files(group_key)
             wanted = {f"{str(it.get('tiket_id') or '').strip()}.pdf" for it in group_items}
+            if existing is None:
+                log.warning("JOB-3: cek duplikat id=%s tidak tersedia -- tetap upload", group_key)
+            else:
+                log.info("JOB-3: cek duplikat id=%s: %d/%d file sudah ada di App B",
+                         group_key, len(wanted & existing), len(wanted))
             if existing is not None and wanted <= existing:
                 dup_groups += 1
                 log.info("JOB-3: skip id=%s (sudah diupload, %d file)", group_key, len(wanted))
@@ -664,6 +692,7 @@ JOB_RUNNERS = {"job1": run_job1, "job2": run_job2, "job3": run_job3}
 def _execute(job_name: str, slot: Optional[str]):
     """Jalankan 1 job dengan lock per job (+ lock global bila JOB_SERIAL).
     slot=None berarti run manual (--run): tidak dicek/dicatat di state file."""
+    run_label = f"slot={slot}" if slot else "manual"
     with _LockGuard(job_name) as acquired:
         if not acquired:
             log.warning("SKIP %s: instance sebelumnya masih berjalan (lock aktif)", job_name)
@@ -671,18 +700,28 @@ def _execute(job_name: str, slot: Optional[str]):
 
         serial_lock = _LockGuard("scheduler_serial", wait=True) if JOB_SERIAL else nullcontext(True)
         with serial_lock:
+            log.info("%s: lock didapat (%s, JOB_SERIAL=%s)", job_name.upper(), run_label, JOB_SERIAL)
             # Cek ulang setelah (mungkin) menunggu -- bisa saja slot ini sudah
             # dijalankan proses lain selama kita antre.
             if slot and _slot_done(job_name, slot):
+                log.info("%s: %s sudah dijalankan proses lain, skip", job_name.upper(), run_label)
                 return
+            t0 = time.monotonic()
+            result = "GAGAL"
             try:
-                JOB_RUNNERS[job_name]()
+                if JOB_RUNNERS[job_name]():
+                    result = "SUKSES"
+                else:
+                    result = "TIDAK SUKSES"  # gagal atau di-skip, lihat log di atas
             except Exception:
                 log.exception("%s: exception tak terduga", job_name.upper())
+            log.info("%s: selesai (%s) hasil=%s durasi=%.1fs",
+                     job_name.upper(), run_label, result, time.monotonic() - t0)
             if slot:
                 # Dicatat walaupun gagal: retry sudah dilakukan di dalam job,
                 # percobaan berikutnya di slot jadwal selanjutnya.
                 _mark_slot_done(job_name, slot)
+                log.info("%s: slot %s ditandai selesai", job_name.upper(), slot)
 
 
 def main():
@@ -692,6 +731,7 @@ def main():
     args = parser.parse_args()
 
     if args.run:
+        log.info("Run manual diminta: %s", ", ".join(args.run))
         for job_name in args.run:
             _execute(job_name, slot=None)
         return
@@ -700,6 +740,7 @@ def main():
         slot = _due_slot(job_name)
         if slot is None or _slot_done(job_name, slot):
             continue
+        log.info("%s: slot %s jatuh tempo", job_name.upper(), slot)
         _execute(job_name, slot)
 
 
