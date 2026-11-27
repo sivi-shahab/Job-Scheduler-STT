@@ -20,8 +20,19 @@ Aturan bisnis:
 Alur transformasi::
 
     base -> filled -> agree_only ─┐
-                                   ├─> joined -> INSERT
-    recording (H-N s/d hari Agree, durasi > 60 dtk) ┘
+                                  ├─> joined -> INSERT
+    rec (H-N s/d hari Agree, durasi > 60 dtk) ┘
+
+Catatan performa (versi optimasi):
+    - CTE ``rec`` memfilter tabel rekaman sekali dengan batas tanggal per batch:
+      ``(last_contact_time paling awal - lookback) s/d end_date``. Tanpa ini, batas per
+      baris (``a.last_contact_time``) baru diketahui saat runtime sehingga planner
+      tidak bisa memangkas apa pun dan seluruh tabel rekaman terbaca.
+    - Semi-join ``IN (SELECT ... FROM agree_only)`` mengecilkan sisi hash join.
+    - ``AS MATERIALIZED`` memaksa tiap tahap dihitung sekali (``agree_only``
+      direferensikan 3x) dan memberi planner jumlah baris yang pasti, bukan
+      estimasi berantai yang sering melenceng.
+    - ``SET LOCAL work_mem`` menjaga hash join tetap di memori (``Batches: 1``).
 
 Job bersifat idempotent berkat ``ON CONFLICT (tiket_id, file_path) DO NOTHING``,
 sehingga aman dijalankan berulang kali (mis. tiap jam). Unique index
@@ -87,9 +98,12 @@ EXCLUDED_CAMPAIGNS       = env_list("JOB1_EXCLUDED_CAMPAIGNS")
 
 _excluded_sql = ", ".join(_sql_literal(c) for c in EXCLUDED_CAMPAIGNS)
 
+# Hash join tetap di memori; SET LOCAL otomatis kembali saat transaksi selesai.
+WORK_MEM = "256MB"
+
 
 INSERT_SQL = f"""
-WITH base AS (                                   -- Agree terakhir per ticket + campaign
+WITH base AS MATERIALIZED (                      -- Agree terakhir per ticket + campaign
     SELECT DISTINCT ON (a.ticket_id, a.campaign_id)
         a.ticket_id      AS id,
         a.prospect_id,
@@ -104,7 +118,7 @@ WITH base AS (                                   -- Agree terakhir per ticket + 
       AND a.campaign_id NOT IN ({_excluded_sql})
     ORDER BY a.ticket_id, a.campaign_id, a.created_time DESC, a.prospect_id DESC  -- tiebreak deterministik
 ),
-filled AS (                                      -- microsite -> agent terakhir di grup agent
+filled AS MATERIALIZED (                         -- microsite -> agent terakhir di grup agent
     SELECT
         b.*,
         CASE WHEN b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
@@ -112,7 +126,7 @@ filled AS (                                      -- microsite -> agent terakhir 
         CASE WHEN b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
              THEN h.created_time ELSE b.created_time_raw END AS last_contact_time
     FROM base b
-    LEFT JOIN LATERAL (
+    LEFT JOIN LATERAL (                          -- tanpa batas tanggal
         SELECT x.created_by, x.created_time
         FROM dashboard.{TABLE_TIME_FRAME} x
         WHERE b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
@@ -126,10 +140,26 @@ filled AS (                                      -- microsite -> agent terakhir 
         LIMIT 1
     ) h ON TRUE
 ),
-agree_only AS (
+agree_only AS MATERIALIZED (
     SELECT *
     FROM filled
     WHERE agent_id IS NOT NULL
+),
+rec AS MATERIALIZED (                            -- rekaman difilter 1x, batas tanggal per batch
+    SELECT
+        rr.recording_customer_id,
+        rr.agent_id,
+        rr.created_time,
+        rr.a_number,
+        rr.file_path
+    FROM dashboard.{TABLE_RECORDING} rr
+    WHERE rr.duration > {MIN_DURATION_SEC}
+      AND rr.file_path IS NOT NULL
+      AND rr.created_time >= (SELECT MIN(last_contact_time)::date FROM agree_only)
+                             - (:lookback_days * INTERVAL '1 day')
+      AND rr.created_time <  CAST(:end_date AS date)
+      AND rr.recording_customer_id IN (SELECT prospect_id FROM agree_only)
+      AND rr.agent_id              IN (SELECT agent_id    FROM agree_only)
 ),
 joined AS (                                      -- recording: (last_contact - N hari) s/d akhir hari Agree, > 1 menit
     SELECT
@@ -149,12 +179,10 @@ joined AS (                                      -- recording: (last_contact - N
     FROM agree_only a
     LEFT JOIN dashboard.{TABLE_CAMPAIGN} c
            ON c.code = a.campaign_code
-    JOIN dashboard.{TABLE_RECORDING} rr
+    JOIN rec rr
            ON rr.recording_customer_id = a.prospect_id
-          AND rr.agent_id      = a.agent_id
-          AND rr.duration      > {MIN_DURATION_SEC}
-          AND rr.file_path IS NOT NULL
-          AND rr.created_time >= a.last_contact_time::date - (:lookback_days * INTERVAL '1 day')  -- DIUBAH
+          AND rr.agent_id              = a.agent_id
+          AND rr.created_time >= a.last_contact_time::date - (:lookback_days * INTERVAL '1 day')
           AND rr.created_time <  a.last_contact_time::date + INTERVAL '1 day'
 )
 INSERT INTO dashboard.recording_tms_api (
@@ -202,7 +230,10 @@ def main(source_api: str, start_date: date, end_date: date, lookback_days: int) 
     try:
         log.info("Membuka koneksi & transaksi")
         with engine.begin() as conn:
-            log.info("Koneksi OK, menjalankan INSERT ETL")
+            log.info("Koneksi OK, set work_mem=%s", WORK_MEM)
+            conn.execute(text(f"SET LOCAL work_mem = '{WORK_MEM}'"))
+
+            log.info("Menjalankan INSERT ETL")
             t_query = time.monotonic()
             result = conn.execute(text(INSERT_SQL), {
                 "start_date":    start_date,
@@ -252,4 +283,4 @@ if __name__ == "__main__":
              end_date=args.end_date, lookback_days=args.lookback_days)
     except Exception as e:
         log.error("Failed to run job: %s", _error_message(e))
-        sys.exit(1)  # wajib non-nol agar cron tidak
+        sys.exit(1)  # wajib non-nol agar cron tidak menganggap sukses
