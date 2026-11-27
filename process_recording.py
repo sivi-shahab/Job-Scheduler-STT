@@ -6,6 +6,10 @@ import re
 import sys
 import uuid
 import shlex
+import shutil
+import stat
+import subprocess as sp
+import tempfile
 import socket
 import time
 import logging
