@@ -12,27 +12,41 @@ Aturan bisnis:
        yang sama sebelum waktu Agree, tanpa batas tanggal dan apa pun statusnya.
 3. Recording diambil dari agent tersebut untuk nasabah yang sama, durasi > 60 detik,
        dalam N hari kalender ke belakang (JOB1_LOOKBACK_DAYS / ``--lookback-days``) dari
-       **tanggal Agree** s/d akhir hari Agree. Semua recording yang memenuhi syarat
-       dimasukkan (satu baris per recording).
+       **last_contact_time** s/d akhir hari last_contact_time. Semua recording yang
+       memenuhi syarat dimasukkan (satu baris per recording).
 4. ``mis_date`` / ``julian_mis_date`` diambil dari ``last_contact_time``
        (= waktu Agree untuk Agree biasa, = kontak agent terakhir untuk microsite).
 
 Alur transformasi::
 
-    base -> filled -> agree_only ─┐
-                                  ├─> joined -> INSERT
-    rec (H-N s/d hari Agree, durasi > 60 dtk) ┘
+    base -> base_micro -> micro ─┐
+                                  ├─> agree_only ─> joined -> INSERT
+    rec (semi-join kunci, durasi > 60 dtk) ────────┘
 
-Catatan performa (versi optimasi):
-    - CTE ``rec`` memfilter tabel rekaman sekali dengan batas tanggal per batch:
-      ``(last_contact_time paling awal - lookback) s/d end_date``. Tanpa ini, batas per
-      baris (``a.last_contact_time``) baru diketahui saat runtime sehingga planner
-      tidak bisa memangkas apa pun dan seluruh tabel rekaman terbaca.
-    - Semi-join ``IN (SELECT ... FROM agree_only)`` mengecilkan sisi hash join.
-    - ``AS MATERIALIZED`` memaksa tiap tahap dihitung sekali (``agree_only``
-      direferensikan 3x) dan memberi planner jumlah baris yang pasti, bukan
-      estimasi berantai yang sering melenceng.
-    - ``SET LOCAL work_mem`` menjaga hash join tetap di memori (``Batches: 1``).
+Catatan performa (dirancang untuk DB TANPA index):
+    - Tidak ada ``LATERAL`` sama sekali. ``LATERAL`` dieksekusi sekali per baris
+      sisi kiri; tanpa index setiap eksekusi adalah sequential scan, sehingga
+      biayanya N x scan. CTE ``micro`` menggantinya dengan ``DISTINCT ON`` di atas
+      satu scan, hasilnya identik.
+    - Tabel rekaman discan sekali di CTE ``rec``, disaring lewat semi-join kunci
+      **berpasangan** ``(recording_customer_id, agent_id)``. Pasangan, bukan dua
+      ``IN`` terpisah, agar kombinasi silang (nasabah A x agent B yang tidak ada
+      di daftar Agree) terbuang sebelum hash join.
+    - Tidak ada batas tanggal absolut pada ``rec``. Karena aturan 2 tanpa batas
+      tanggal, ``last_contact_time`` bisa jauh di masa lalu, jadi batas absolut
+      apa pun akan melebar mengikuti baris tertua dan tidak memangkas apa pun.
+      Jendela per baris tetap diterapkan di CTE ``joined``.
+    - Total kerja: 3 sequential scan tetap (base, micro, rec), tidak bergantung
+      jumlah baris Agree. Ini batas bawah tanpa index.
+    - ``AS MATERIALIZED`` memberi planner jumlah baris yang pasti di tiap tahap,
+      bukan estimasi berantai yang sering melenceng.
+    - ``SET LOCAL work_mem`` hanya berguna bila ``EXPLAIN (ANALYZE, BUFFERS)``
+      menunjukkan ``Batches:`` > 1 atau ``Sort Method: external merge``.
+
+Kalau masih lambat, ongkosnya ada di scan tabel dan bukan di bentuk query.
+Dua jalan keluar: buat ``idx_rec_cust_agent_time`` (paling efektif), atau arahkan
+``JOB1_TABLE_RECORDING`` ke tabel staging berisi rekaman ~20 hari terakhir yang
+di-refresh sekali sehari.
 
 Job bersifat idempotent berkat ``ON CONFLICT (tiket_id, file_path) DO NOTHING``,
 sehingga aman dijalankan berulang kali (mis. tiap jam). Unique index
@@ -52,14 +66,17 @@ Env:
     DATABASE_URL dan JOB1_* -- lihat .env. Dibaca lewat env_config.py (.env di
     folder yang sama dengan env_config.py).
 
-Index (dibuat sekali; yang unique wajib)::
+Index::
 
-    CREATE INDEX IF NOT EXISTS idx_tf_ticket_campaign_time
-        ON dashboard."manaf_tms_prospect_time_frame" (ticket_id, campaign_id, created_time DESC);
-    CREATE INDEX IF NOT EXISTS idx_rec_cust_agent_time
-        ON dashboard."MANAF_ecentrix_recording" (recording_customer_id, agent_id, created_time DESC);
+    -- WAJIB; tanpa ini INSERT gagal
     CREATE UNIQUE INDEX IF NOT EXISTS ux_recording_tms_api_tiket_file
         ON dashboard.recording_tms_api (tiket_id, file_path);
+
+    -- OPSIONAL, sangat disarankan; menurunkan durasi dari menit ke detik
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_rec_cust_agent_time
+        ON dashboard."MANAF_ecentrix_recording" (recording_customer_id, agent_id, created_time DESC);
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tf_ticket_campaign_time
+        ON dashboard."manaf_tms_prospect_time_frame" (ticket_id, campaign_id, created_time DESC);
 """
 from datetime import date, timedelta
 import argparse
@@ -98,12 +115,13 @@ EXCLUDED_CAMPAIGNS       = env_list("JOB1_EXCLUDED_CAMPAIGNS")
 
 _excluded_sql = ", ".join(_sql_literal(c) for c in EXCLUDED_CAMPAIGNS)
 
-# Hash join tetap di memori; SET LOCAL otomatis kembali saat transaksi selesai.
+# Sort/hash tetap di memori. Cek EXPLAIN dulu; kalau Batches: 1 dan Sort Method
+# bukan "external merge", baris SET LOCAL di main() bisa dihapus.
 WORK_MEM = "256MB"
 
 
 INSERT_SQL = f"""
-WITH base AS MATERIALIZED (                      -- Agree terakhir per ticket + campaign
+WITH base AS MATERIALIZED (                      -- 1x scan: Agree terakhir per ticket + campaign
     SELECT DISTINCT ON (a.ticket_id, a.campaign_id)
         a.ticket_id      AS id,
         a.prospect_id,
@@ -118,34 +136,48 @@ WITH base AS MATERIALIZED (                      -- Agree terakhir per ticket + 
       AND a.campaign_id NOT IN ({_excluded_sql})
     ORDER BY a.ticket_id, a.campaign_id, a.created_time DESC, a.prospect_id DESC  -- tiebreak deterministik
 ),
-filled AS MATERIALIZED (                         -- microsite -> agent terakhir di grup agent
+base_micro AS MATERIALIZED (                     -- hanya baris microsite; mengecilkan sisi join micro
+    SELECT id, campaign_code, created_time_raw
+    FROM base
+    WHERE agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
+),
+micro AS MATERIALIZED (                          -- 1x scan: agent terakhir sebelum Agree, TANPA batas tanggal
+    SELECT DISTINCT ON (x.ticket_id, x.campaign_id)
+        x.ticket_id,
+        x.campaign_id,
+        x.created_by,
+        x.created_time
+    FROM dashboard.{TABLE_TIME_FRAME} x
+    JOIN base_micro b
+      ON b.id             = x.ticket_id
+     AND b.campaign_code  = x.campaign_id
+     AND x.created_time   < b.created_time_raw   -- harus sebelum waktu Agree
+    WHERE x.group_id    = {_sql_literal(AGENT_GROUP)}
+      AND x.created_by IS NOT NULL
+      AND x.created_by <> {_sql_literal(MICROSITE_AGENT)}
+    ORDER BY x.ticket_id, x.campaign_id, x.created_time DESC   -- yang paling dekat ke Agree
+),
+agree_only AS MATERIALIZED (                     -- microsite mewarisi agent; tanpa agent dibuang
     SELECT
-        b.*,
-        CASE WHEN b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
-             THEN h.created_by   ELSE b.agent_id_raw     END AS agent_id,
-        CASE WHEN b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
-             THEN h.created_time ELSE b.created_time_raw END AS last_contact_time
+        b.id,
+        b.prospect_id,
+        b.customer_id,
+        b.campaign_code,
+        b.agent_id_raw,
+        b.created_time_raw,
+        COALESCE(m.created_by,
+                 NULLIF(b.agent_id_raw, {_sql_literal(MICROSITE_AGENT)}))  AS agent_id,
+        COALESCE(m.created_time,
+                 CASE WHEN b.agent_id_raw <> {_sql_literal(MICROSITE_AGENT)}
+                      THEN b.created_time_raw END)                         AS last_contact_time
     FROM base b
-    LEFT JOIN LATERAL (                          -- tanpa batas tanggal
-        SELECT x.created_by, x.created_time
-        FROM dashboard.{TABLE_TIME_FRAME} x
-        WHERE b.agent_id_raw = {_sql_literal(MICROSITE_AGENT)}
-          AND x.ticket_id   = b.id
-          AND x.campaign_id = b.campaign_code
-          AND x.group_id    = {_sql_literal(AGENT_GROUP)}
-          AND x.created_by IS NOT NULL
-          AND x.created_by <> {_sql_literal(MICROSITE_AGENT)}
-          AND x.created_time < b.created_time_raw
-        ORDER BY x.created_time DESC
-        LIMIT 1
-    ) h ON TRUE
+    LEFT JOIN micro m
+           ON m.ticket_id   = b.id
+          AND m.campaign_id = b.campaign_code
+    WHERE COALESCE(m.created_by,
+                   NULLIF(b.agent_id_raw, {_sql_literal(MICROSITE_AGENT)})) IS NOT NULL
 ),
-agree_only AS MATERIALIZED (
-    SELECT *
-    FROM filled
-    WHERE agent_id IS NOT NULL
-),
-rec AS MATERIALIZED (                            -- rekaman difilter 1x, batas tanggal per batch
+rec AS MATERIALIZED (                            -- 1x scan: semi-join kunci berpasangan
     SELECT
         rr.recording_customer_id,
         rr.agent_id,
@@ -155,13 +187,11 @@ rec AS MATERIALIZED (                            -- rekaman difilter 1x, batas t
     FROM dashboard.{TABLE_RECORDING} rr
     WHERE rr.duration > {MIN_DURATION_SEC}
       AND rr.file_path IS NOT NULL
-      AND rr.created_time >= (SELECT MIN(last_contact_time)::date FROM agree_only)
-                             - (:lookback_days * INTERVAL '1 day')
-      AND rr.created_time <  CAST(:end_date AS date)
-      AND rr.recording_customer_id IN (SELECT prospect_id FROM agree_only)
-      AND rr.agent_id              IN (SELECT agent_id    FROM agree_only)
+      AND (rr.recording_customer_id, rr.agent_id) IN (
+              SELECT prospect_id, agent_id FROM agree_only
+          )
 ),
-joined AS (                                      -- recording: (last_contact - N hari) s/d akhir hari Agree, > 1 menit
+joined AS (                                      -- jendela per baris: (last_contact - N hari) s/d akhir hari last_contact
     SELECT
         TO_CHAR(a.last_contact_time, 'YYYYDDD')  AS julian_mis_date,
         TO_CHAR(a.last_contact_time, 'YYYYMMDD') AS mis_date,
