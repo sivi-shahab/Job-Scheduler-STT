@@ -167,15 +167,45 @@ def fmt_dur(dur: float | None) -> str:
 
 
 # ------------------ SCP --------------------
-def scp_gsm(remote_path: str, local_path: pathlib.Path, tiket_id: str) -> bool:
-    """Tarik .gsm dari remote (10.155.32.15) ke recording_gsm."""
-    if not SSH_KEY_PATH.exists():
-        log.error("[tiket=%s] SSH key tidak ditemukan: %s (set env SSH_KEY)", tiket_id, SSH_KEY_PATH)
-        return False
+
+
+
+def _get_usable_ssh_key(src_key: pathlib.Path, tiket_id: str) -> pathlib.Path | None:
+    """
+    Pastikan SSH key siap pakai dengan permission 0600.
+    Jika berada di read-only volume (Kubernetes Secret), salin ke /tmp terlebih dahulu.
+    """
+    if not src_key.exists():
+        log.error("[tiket=%s] SSH key tidak ditemukan: %s (set env SSH_KEY)", tiket_id, src_key)
+        return None
+
+    # Cek apakah permission sudah 0600 (misal dari Kubernetes defaultMode: 0600)
+    current_mode = stat.S_IMODE(src_key.stat().st_mode)
+    if current_mode == 0o600:
+        return src_key
+
+    # Coba ubah permission langsung jika filesystem writable
     try:
-        os.chmod(SSH_KEY_PATH, 0o600)  # pastikan permission aman
-    except Exception as e:
-        log.warning("[tiket=%s] Gagal chmod 600 pada key %s: %s", tiket_id, SSH_KEY_PATH, e)
+        os.chmod(src_key, 0o600)
+        return src_key
+    except OSError:
+        # Fallback untuk Kubernetes Read-Only Secret mount: salin ke /tmp
+        tmp_key = pathlib.Path(tempfile.gettempdir()) / f"vtt_{src_key.name}"
+        try:
+            if not tmp_key.exists() or stat.S_IMODE(tmp_key.stat().st_mode) != 0o600:
+                shutil.copyfile(src_key, tmp_key)
+                os.chmod(tmp_key, 0o600)
+            return tmp_key
+        except Exception as e:
+            log.error("[tiket=%s] Gagal menyiapkan salinan SSH key di %s: %s", tiket_id, tmp_key, e)
+            return None
+
+
+def scp_gsm(remote_path: str, local_path: pathlib.Path, tiket_id: str) -> bool:
+    """Tarik .gsm dari remote (10.155.32.15) ke recording_gsm (Kube-ready)."""
+    usable_key = _get_usable_ssh_key(SSH_KEY_PATH, tiket_id)
+    if not usable_key:
+        return False
 
     local_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -183,15 +213,21 @@ def scp_gsm(remote_path: str, local_path: pathlib.Path, tiket_id: str) -> bool:
         try:
             cmd = [
                 "scp",
-                "-i", str(SSH_KEY_PATH),
+                "-i", str(usable_key),
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ConnectTimeout=15",
+                "-o", "ServerAliveInterval=10",
+                "-o", "ServerAliveCountMax=3",
                 f"{REMOTE_USER}@{REMOTE_HOST}:{remote_path}",
                 str(local_path),
             ]
-            log.info("[tiket=%s] SCP attempt %d/%d: %s@%s:%s -> %s (key=%s)",
-                      tiket_id, attempt, SCP_RETRIES + 1, REMOTE_USER, REMOTE_HOST,
-                      remote_path, local_path, SSH_KEY_PATH)
+            log.info(
+                "[tiket=%s] SCP attempt %d/%d: %s@%s:%s -> %s (key=%s)",
+                tiket_id, attempt, SCP_RETRIES + 1, REMOTE_USER, REMOTE_HOST,
+                remote_path, local_path, usable_key
+            )
             t0 = time.time()
             r = run_cmd(cmd, check=True)
             elapsed = time.time() - t0
@@ -208,19 +244,79 @@ def scp_gsm(remote_path: str, local_path: pathlib.Path, tiket_id: str) -> bool:
                     local_path.unlink(missing_ok=True)
                 except Exception:
                     pass
-                # lanjut ke attempt berikutnya, bukan langsung return True
             else:
-                log.info("[tiket=%s] SCP OK dalam %.2fs, size=%d bytes -> %s",
-                          tiket_id, elapsed, sz, local_path)
+                log.info(
+                    "[tiket=%s] SCP OK dalam %.2fs, size=%d bytes -> %s",
+                    tiket_id, elapsed, sz, local_path
+                )
                 return True
         except sp.CalledProcessError as e:
-            log.warning("[tiket=%s] SCP gagal (attempt %d/%d): %s\nOUTPUT:\n%s",
-                        tiket_id, attempt, SCP_RETRIES + 1, e, e.stdout)
+            err_msg = (e.stderr or e.stdout or "").strip()
+            log.warning(
+                "[tiket=%s] SCP gagal (attempt %d/%d): exit=%s | detail=%s",
+                tiket_id, attempt, SCP_RETRIES + 1, e.returncode, err_msg
+            )
         time.sleep(1.2 * attempt)
 
-    log.error("[tiket=%s] SCP gagal setelah %d percobaan, remote_path=%s",
-               tiket_id, SCP_RETRIES + 1, remote_path)
+    log.error(
+        "[tiket=%s] SCP gagal setelah %d percobaan, remote_path=%s",
+        tiket_id, SCP_RETRIES + 1, remote_path
+    )
     return False
+# def scp_gsm(remote_path: str, local_path: pathlib.Path, tiket_id: str) -> bool:
+#     """Tarik .gsm dari remote (10.155.32.15) ke recording_gsm."""
+#     if not SSH_KEY_PATH.exists():
+#         log.error("[tiket=%s] SSH key tidak ditemukan: %s (set env SSH_KEY)", tiket_id, SSH_KEY_PATH)
+#         return False
+#     try:
+#         os.chmod(SSH_KEY_PATH, 0o600)  # pastikan permission aman
+#     except Exception as e:
+#         log.warning("[tiket=%s] Gagal chmod 600 pada key %s: %s", tiket_id, SSH_KEY_PATH, e)
+
+#     local_path.parent.mkdir(parents=True, exist_ok=True)
+
+#     for attempt in range(1, SCP_RETRIES + 2):
+#         try:
+#             cmd = [
+#                 "scp",
+#                 "-i", str(SSH_KEY_PATH),
+#                 "-o", "BatchMode=yes",
+#                 "-o", "StrictHostKeyChecking=no",
+#                 f"{REMOTE_USER}@{REMOTE_HOST}:{remote_path}",
+#                 str(local_path),
+#             ]
+#             log.info("[tiket=%s] SCP attempt %d/%d: %s@%s:%s -> %s (key=%s)",
+#                       tiket_id, attempt, SCP_RETRIES + 1, REMOTE_USER, REMOTE_HOST,
+#                       remote_path, local_path, SSH_KEY_PATH)
+#             t0 = time.time()
+#             r = run_cmd(cmd, check=True)
+#             elapsed = time.time() - t0
+#             log.debug("[tiket=%s] scp out:\n%s", tiket_id, r.stdout)
+
+#             sz = file_size(local_path)
+#             if sz <= 0:
+#                 log.error(
+#                     "[tiket=%s] SCP exit 0 TAPI FILE HASIL KOSONG/TIDAK ADA (size=%s) di %s "
+#                     "— kemungkinan file remote kosong/rusak, atau file_path di DB salah/sudah dipindah",
+#                     tiket_id, sz, local_path,
+#                 )
+#                 try:
+#                     local_path.unlink(missing_ok=True)
+#                 except Exception:
+#                     pass
+#                 # lanjut ke attempt berikutnya, bukan langsung return True
+#             else:
+#                 log.info("[tiket=%s] SCP OK dalam %.2fs, size=%d bytes -> %s",
+#                           tiket_id, elapsed, sz, local_path)
+#                 return True
+#         except sp.CalledProcessError as e:
+#             log.warning("[tiket=%s] SCP gagal (attempt %d/%d): %s\nOUTPUT:\n%s",
+#                         tiket_id, attempt, SCP_RETRIES + 1, e, e.stdout)
+#         time.sleep(1.2 * attempt)
+
+#     log.error("[tiket=%s] SCP gagal setelah %d percobaan, remote_path=%s",
+#                tiket_id, SCP_RETRIES + 1, remote_path)
+#     return False
 
 
 # ------------- Convert & Move --------------
