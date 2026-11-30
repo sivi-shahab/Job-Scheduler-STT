@@ -119,6 +119,8 @@ _excluded_sql = ", ".join(_sql_literal(c) for c in EXCLUDED_CAMPAIGNS)
 # bukan "external merge", baris SET LOCAL di main() bisa dihapus.
 WORK_MEM = "256MB"
 
+STATEMENT_TIMEOUT = "15min"
+
 
 INSERT_SQL = f"""
 WITH base AS MATERIALIZED (                      -- 1x scan: Agree terakhir per ticket + campaign
@@ -260,10 +262,25 @@ def main(source_api: str, start_date: date, end_date: date, lookback_days: int) 
     try:
         log.info("Membuka koneksi & transaksi")
         with engine.begin() as conn:
-            log.info("Koneksi OK, set work_mem=%s", WORK_MEM)
+            log.info("Koneksi OK, set work_mem=%s, enable_nestloop=off, jit=off, statement_timeout=%s",
+                     WORK_MEM, STATEMENT_TIMEOUT)
             conn.execute(text(f"SET LOCAL work_mem = '{WORK_MEM}'"))
+            # Tabel time_frame cepat bloat -> statistik basi -> planner menebak base_micro = 1 baris
+            # lalu memilih Nested Loop yang memindai tabel time_frame sekali per baris microsite
+            # (terbukti di EXPLAIN 2026-11-30). Semua join di query ini paling cepat dengan Hash/Merge Join.
+            conn.execute(text("SET LOCAL enable_nestloop = off"))
+            # Overhead compile JIT (Inlining + Optimization) tidak sebanding untuk query ini.
+            conn.execute(text("SET LOCAL jit = off"))
+            conn.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
 
             log.info("Menjalankan INSERT ETL")
+
+
+
+            # log.info("Koneksi OK, set work_mem=%s", WORK_MEM)
+            # conn.execute(text(f"SET LOCAL work_mem = '{WORK_MEM}'"))
+
+            # log.info("Menjalankan INSERT ETL")
             t_query = time.monotonic()
             result = conn.execute(text(INSERT_SQL), {
                 "start_date":    start_date,
