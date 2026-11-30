@@ -121,7 +121,6 @@ WORK_MEM = "256MB"
 
 STATEMENT_TIMEOUT = "15min"
 
-
 INSERT_SQL = f"""
 WITH base AS MATERIALIZED (                      -- 1x scan: Agree terakhir per ticket + campaign
     SELECT DISTINCT ON (a.ticket_id, a.campaign_id)
@@ -274,13 +273,6 @@ def main(source_api: str, start_date: date, end_date: date, lookback_days: int) 
             conn.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
 
             log.info("Menjalankan INSERT ETL")
-
-
-
-            # log.info("Koneksi OK, set work_mem=%s", WORK_MEM)
-            # conn.execute(text(f"SET LOCAL work_mem = '{WORK_MEM}'"))
-
-            # log.info("Menjalankan INSERT ETL")
             t_query = time.monotonic()
             result = conn.execute(text(INSERT_SQL), {
                 "start_date":    start_date,
