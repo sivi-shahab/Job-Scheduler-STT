@@ -10,8 +10,9 @@ dibaca dari .env / ConfigMap / Secret (lihat JOB_SCHEDULE di bawah).
 Job:
 - Job 1 -> isi dashboard.recording_tms_api (refresh_recording_tms_api.py)
 - Job 2 -> proses recordings / set processed_at (process_recording.py)
-- Job 3 -> ambil daftar cashline (App A) -> warm cache -> download PDF ->
-           upload_transcript per grup ID ke App B
+- Job 3 -> ambil daftar cashline (App A) per load_date H-1..H-N -> warm cache ->
+           download PDF -> upload_transcript per grup ID ke App B -> laporan
+           run (best-effort) ke App B /pipeline/intake_report
 
 Arsitektur Kubernetes Deployment:
 - Berjalan terus sebagai proses utama container (PID 1) dengan polling interval
@@ -34,15 +35,16 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
 
-from env_config import env, env_bool, env_int, env_list
+from env_config import env, env_bool, env_int, env_list, env_opt, env_opt_bool, env_opt_int
 
 # Pastikan stdout selalu flush per baris di dalam container Kubernetes / Argo CD
 if hasattr(sys.stdout, "reconfigure"):
@@ -185,6 +187,32 @@ APPB_LOGIN_URL = env("APPB_LOGIN_URL")
 APPB_USERNAME = env("APPB_USERNAME")
 APPB_PASSWORD = env("APPB_PASSWORD")
 
+# Key opsional (boleh tidak ada di .env lama): JOB-3 mundur beberapa tanggal.
+# Daftar App A diambil per load_date H-1..H-N (+ H-0 dulu bila INCLUDE_TODAY).
+JOB3_LOOKBACK_DAYS = env_opt_int("JOB3_LOOKBACK_DAYS", 3)
+JOB3_INCLUDE_TODAY = env_opt_bool("JOB3_INCLUDE_TODAY", False)
+if JOB3_LOOKBACK_DAYS < 1:
+    sys.exit(f"Konfigurasi 'JOB3_LOOKBACK_DAYS'={JOB3_LOOKBACK_DAYS} minimal 1")
+
+
+def _default_intake_report_url(upload_url: str) -> str:
+    """UPLOAD_API_URL dengan path diganti /pipeline/intake_report ('' bila URL tidak valid)."""
+    parts = urlsplit(upload_url.strip())
+    if not (parts.scheme and parts.netloc):
+        return ""
+    return urlunsplit((parts.scheme, parts.netloc, "/pipeline/intake_report", "", ""))
+
+
+# Laporan run JOB-3 ke App B. Tidak di-set -> diturunkan dari UPLOAD_API_URL;
+# di-set kosong (INTAKE_REPORT_URL=) -> laporan dinonaktifkan.
+_intake_report_raw = env_opt("INTAKE_REPORT_URL")
+INTAKE_REPORT_URL = (
+    _default_intake_report_url(UPLOAD_API_URL) if _intake_report_raw is None
+    else _intake_report_raw.strip()
+)
+# Laporan best-effort: timeout pendek supaya tidak menahan loop scheduler.
+INTAKE_REPORT_TIMEOUT = min(HTTP_TIMEOUT, 10)
+
 
 # ==============================================================
 # GRACEFUL SHUTDOWN (SIGTERM / SIGINT dari Kubernetes)
@@ -236,6 +264,77 @@ def _slot_done(job_name: str, slot: str) -> bool:
 
 def _mark_slot_done(job_name: str, slot: str):
     STATE_FILES[job_name].write_text(slot, encoding="utf-8")
+    _handled_slots[job_name].add(slot)
+
+
+# --------------------------------------------------------------
+# Slot terlewat: slot yang lewat grace tanpa pernah dijalankan.
+# Hanya di mode daemon, hanya slot SESUDAH proses start, disimpan di
+# memori sampai terkirim di laporan JOB-3 berikutnya.
+# --------------------------------------------------------------
+_SLOT_FMT = "%Y-%m-%d %H:%M"
+_MISSED_SLOTS_MAX = 500
+
+# Per job: slot >= nilai ini belum dinilai. Kosong = pelacakan nonaktif (run manual).
+_slot_check_from: dict[str, datetime] = {}
+# Slot yang sudah ditangani proses ini (dijalankan / ternyata sudah dijalankan proses lain).
+_handled_slots: dict[str, set] = {name: set() for name in JOB_SCHEDULE}
+# Slot terlewat yang belum terkirim ke App B: [{"job": "job3", "slot": "YYYY-MM-DD HH:MM"}].
+_missed_slots: list[dict] = []
+
+
+def _job_label(job_name: str) -> str:
+    """'job3' -> 'JOB-3' (gaya log job)."""
+    return job_name.upper().replace("JOB", "JOB-", 1)
+
+
+def _start_slot_tracking(started_at: datetime) -> None:
+    for name in JOB_SCHEDULE:
+        _slot_check_from[name] = started_at
+
+
+def _scheduled_slots_between(job_name: str, start: datetime, end: datetime) -> list[datetime]:
+    """Semua slot jadwal job dengan start <= slot < end (lintas hari, ikut *_DAYS)."""
+    cfg = JOB_SCHEDULE[job_name]
+    start, end = start.astimezone(TZ), end.astimezone(TZ)
+    out = []
+    d = start.date()
+    while d <= end.date():
+        if d.weekday() in cfg["days"]:
+            for hh, mm in cfg["times"]:
+                slot = datetime(d.year, d.month, d.day, hh, mm, tzinfo=TZ)
+                if start <= slot < end:
+                    out.append(slot)
+        d += timedelta(days=1)
+    return out
+
+
+def _check_missed_slots(job_name: str, now: Optional[datetime] = None) -> list[str]:
+    """WARNING sekali per slot yang lewat grace tanpa pernah dijalankan. Return label slot baru."""
+    start = _slot_check_from.get(job_name)
+    if start is None:
+        return []
+    cutoff = (now or _now()).astimezone(TZ) - timedelta(minutes=MISFIRE_GRACE_MIN)
+    if cutoff <= start:
+        return []
+
+    missed = []
+    for slot_dt in _scheduled_slots_between(job_name, start, cutoff):
+        label = slot_dt.strftime(_SLOT_FMT)
+        if label in _handled_slots[job_name] or _slot_done(job_name, label):
+            continue
+        log.warning(
+            "%s: slot %s terlewat (lewat grace %d menit)",
+            _job_label(job_name), label, MISFIRE_GRACE_MIN,
+        )
+        missed.append(label)
+        _missed_slots.append({"job": job_name, "slot": label})
+    del _missed_slots[:-_MISSED_SLOTS_MAX]
+
+    _slot_check_from[job_name] = cutoff
+    cutoff_label = cutoff.strftime(_SLOT_FMT)
+    _handled_slots[job_name] = {s for s in _handled_slots[job_name] if s >= cutoff_label}
+    return missed
 
 
 def _is_job1_succeeded_today() -> bool:
@@ -512,33 +611,25 @@ def _upload_transcript_multi(pdf_paths: list, campaign: Optional[str] = None) ->
 
 
 # ==============================================================
-# JOB 3 -- cashline: daftar -> warm cache -> download -> upload per grup
+# JOB 3 -- daftar per load_date (mundur beberapa tanggal) & gabung grup
 # ==============================================================
-def run_job3() -> bool:
-    log.info("==== START JOB-3 download+upload cashline (group by id) ====")
-    if not DOWNLOAD_API_KEY:
-        log.warning("JOB-3: DOWNLOAD_API_KEY belum di-set di .env -- download PDF kemungkinan ditolak.")
-    PDF_WORK_DIR.mkdir(parents=True, exist_ok=True)
+def _url_with_load_date(url: str, load_date: str) -> str:
+    """Tambah (atau ganti) parameter load_date, aman bila URL sudah punya query string."""
+    parts = urlsplit(url)
+    params = [p for p in parts.query.split("&") if p and p.split("=", 1)[0] != "load_date"]
+    params.append("load_date=" + quote(load_date))
+    return urlunsplit(parts._replace(query="&".join(params)))
 
-    log.info("JOB-3: [1/4] ambil daftar dari %s", RECORDING_API_URL)
-    t0 = time.monotonic()
-    try:
-        resp = requests.get(RECORDING_API_URL, timeout=HTTP_TIMEOUT)
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception as e:
-        log.error("JOB-3: gagal ambil daftar dari %s: %s", RECORDING_API_URL, e)
-        log.info("==== END JOB-3 ====")
-        return False
 
-    items = payload.get("items", []) or []
-    log.info(
-        "JOB-3: load_date=%s context=%s count=%s",
-        payload.get("load_date"), payload.get("context"), payload.get("count"),
-    )
-    log.info("JOB-3: [1/4] daftar diterima: %d item, durasi=%.1fs", len(items), time.monotonic() - t0)
+def _job3_load_dates(today: Optional[date] = None) -> list[str]:
+    """load_date yang diambil JOB-3 (zona SCHEDULER_TIMEZONE): [H-0,] H-1 .. H-JOB3_LOOKBACK_DAYS."""
+    today = today or _today()
+    first = 0 if JOB3_INCLUDE_TODAY else 1
+    return [(today - timedelta(days=i)).isoformat() for i in range(first, JOB3_LOOKBACK_DAYS + 1)]
 
-    log.info("JOB-3: [2/4] filter campaign & tiket kosong")
+
+def _job3_filter_items(items: list) -> tuple[list, int]:
+    """Buang item di luar JOB3_TARGET_CAMPAIGNS atau tanpa tiket_id. Return (lolos, jumlah skip)."""
     filtered, skip = [], 0
     for it in items:
         campaign = str(it.get("campaign") or "").strip()
@@ -551,11 +642,211 @@ def run_job3() -> bool:
             log.info("JOB-3: skip (tiket_id kosong) id=%s campaign=%s", it.get("id"), campaign)
             continue
         filtered.append(it)
+    return filtered, skip
 
-    groups = _group_items_by_id(filtered)
+
+def _merge_groups(groups: dict, group_dates: dict, new_groups: dict, load_date: str) -> int:
+    """Gabung grup satu load_date ke `groups` (kunci id): item digabung, dedup per tiket_id.
+    group_dates[id] = load_date pertama tempat id itu muncul. Return jumlah id baru."""
+    new_ids = 0
+    for key, items in new_groups.items():
+        if key not in groups:
+            groups[key] = []
+            group_dates[key] = load_date
+            new_ids += 1
+        merged = groups[key]
+        seen = {str(it.get("tiket_id") or "").strip() for it in merged}
+        for it in items:
+            tiket_id = str(it.get("tiket_id") or "").strip()
+            if tiket_id in seen:
+                continue
+            seen.add(tiket_id)
+            merged.append(it)
+    return new_ids
+
+
+# ==============================================================
+# JOB 3 -- laporan run ke App B (POST /pipeline/intake_report, best-effort)
+# ==============================================================
+def _error_text(e: BaseException) -> str:
+    """'HTTP 404' bila error membawa response HTTP, selain itu pesan exception."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status is not None:
+        return f"HTTP {status}"
+    return (str(e) or type(e).__name__)[:300]
+
+
+def _report_ticket_id(group_key: str, group_items: list) -> str:
+    """Field 'id' App A; grup tanpa id memakai prefix tiket_id sebelum '_' (kunci tiket di App B)."""
+    if not group_key.startswith("_no_id_"):
+        return group_key
+    tiket_id = str(group_items[0].get("tiket_id") or "").strip() if group_items else ""
+    return tiket_id.split("_", 1)[0] or group_key
+
+
+def _job3_problem(ticket_id: str, load_date: Optional[str], outcome: str,
+                  tiket_ids_gagal: list, errors: list) -> dict:
+    """Satu grup bermasalah: download_gagal | upload_sebagian | upload_gagal."""
+    return {
+        "ticket_id": ticket_id,
+        "load_date": load_date,
+        "outcome": outcome,
+        "tiket_ids_gagal": list(tiket_ids_gagal),
+        "error": "; ".join(dict.fromkeys(errors))[:500],
+    }
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _job3_build_report(slot: Optional[str], started_at: datetime, finished_at: datetime,
+                       stats: dict, missed_slots: list) -> dict:
+    """Payload laporan sesuai kontrak App B. slot daemon 'YYYY-MM-DD HH:MM' dikirim 'HH:MM'."""
+    return {
+        "slot": slot.split(" ")[-1] if slot else None,
+        "started_at": _iso_utc(started_at),
+        "finished_at": _iso_utc(finished_at),
+        "load_dates": list(stats["load_dates"]),
+        "ok_groups": stats["ok_groups"],
+        "fail_groups": stats["fail_groups"],
+        "dup_groups": stats["dup_groups"],
+        "skip_items": stats["skip_items"],
+        "missed_slots": [dict(m) for m in missed_slots],
+        "list_errors": [dict(e) for e in stats.get("list_errors", [])],
+        "groups": list(stats["groups"]),
+    }
+
+
+def _job3_send_report(report: dict) -> bool:
+    """POST laporan dengan Bearer App B (retry sekali bila 401). Tidak pernah melempar."""
+    try:
+        for attempt in range(2):
+            r = requests.post(
+                INTAKE_REPORT_URL,
+                json=report,
+                headers=_appb_auth_headers(),
+                timeout=INTAKE_REPORT_TIMEOUT,
+            )
+            if r.status_code == 401 and attempt == 0:
+                log.warning("JOB-3: laporan 401 -- refresh token App B lalu retry.")
+                _appb_login(force=True)
+                continue
+            if r.status_code >= 400:
+                log.warning(
+                    "JOB-3: laporan ke %s GAGAL HTTP %s: %s (diabaikan)",
+                    INTAKE_REPORT_URL, r.status_code, (r.text or "")[:200],
+                )
+                return False
+            log.info(
+                "JOB-3: laporan terkirim ke %s (HTTP %s): %d grup bermasalah, %d slot terlewat",
+                INTAKE_REPORT_URL, r.status_code, len(report["groups"]), len(report["missed_slots"]),
+            )
+            return True
+    except Exception as e:
+        log.warning("JOB-3: laporan ke %s GAGAL: %s (diabaikan)", INTAKE_REPORT_URL, e)
+    return False
+
+
+def _job3_report(slot: Optional[str], started_at: datetime, stats: dict) -> None:
+    """Laporkan run JOB-3 ke App B. Best-effort: tidak pernah melempar. Slot terlewat
+    dihapus dari memori hanya bila terkirim (atau laporan nonaktif)."""
+    try:
+        missed = list(_missed_slots)
+        if not INTAKE_REPORT_URL:
+            log.info("JOB-3: laporan ke App B nonaktif (INTAKE_REPORT_URL kosong)")
+            del _missed_slots[:len(missed)]
+            return
+        report = _job3_build_report(slot, started_at, _now(), stats, missed)
+        if _job3_send_report(report):
+            del _missed_slots[:len(missed)]
+    except Exception as e:
+        log.warning("JOB-3: laporan ke App B dilewati karena error: %s", e)
+
+
+# ==============================================================
+# JOB 3 -- cashline: daftar -> warm cache -> download -> upload per grup
+# ==============================================================
+def run_job3(slot: Optional[str] = None) -> bool:
+    """slot = label slot daemon ('YYYY-MM-DD HH:MM'), None untuk run manual (--run).
+    Hasil run dilaporkan ke App B (best-effort, tidak memengaruhi return)."""
+    log.info("==== START JOB-3 download+upload cashline (group by id) ====")
+    started_at = _now()
+    stats = {
+        "load_dates": [], "ok_groups": 0, "fail_groups": 0, "dup_groups": 0,
+        "skip_items": 0, "groups": [], "list_errors": [],
+    }
+    try:
+        return _run_job3(stats)
+    finally:
+        _job3_report(slot, started_at, stats)
+        log.info("==== END JOB-3 ====")
+
+
+def _run_job3(stats: dict) -> bool:
+    """Isi `stats` (dipakai laporan) sambil berjalan, supaya tetap ada walau run terhenti."""
+    if not DOWNLOAD_API_KEY:
+        log.warning("JOB-3: DOWNLOAD_API_KEY belum di-set di .env -- download PDF kemungkinan ditolak.")
+    PDF_WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+    load_dates = _job3_load_dates()
     log.info(
-        "JOB-3: %d item '%s' valid -> %d grup id",
-        len(filtered), ", ".join(sorted(JOB3_TARGET_CAMPAIGNS)), len(groups),
+        "JOB-3: [1/4] ambil daftar dari %s untuk %d load_date: %s "
+        "(JOB3_LOOKBACK_DAYS=%d, JOB3_INCLUDE_TODAY=%s)",
+        RECORDING_API_URL, len(load_dates), ", ".join(load_dates),
+        JOB3_LOOKBACK_DAYS, JOB3_INCLUDE_TODAY,
+    )
+    groups: dict = {}
+    group_dates: dict = {}
+    failed_dates = []
+    for load_date in load_dates:
+        url = _url_with_load_date(RECORDING_API_URL, load_date)
+        t0 = time.monotonic()
+        try:
+            resp = requests.get(url, timeout=HTTP_TIMEOUT)
+            resp.raise_for_status()
+            payload = resp.json()
+            items = payload.get("items", []) or []
+        except Exception as e:
+            failed_dates.append(load_date)
+            stats["list_errors"].append({"load_date": load_date, "error": str(e)[:300]})
+            log.error("JOB-3: gagal ambil daftar load_date=%s dari %s: %s", load_date, url, e)
+            continue
+        stats["load_dates"].append(load_date)
+
+        log.info(
+            "JOB-3: load_date=%s context=%s count=%s",
+            payload.get("load_date"), payload.get("context"), payload.get("count"),
+        )
+        if str(payload.get("load_date") or load_date) != load_date:
+            log.warning(
+                "JOB-3: App A membalas load_date=%s padahal diminta %s",
+                payload.get("load_date"), load_date,
+            )
+        log.info(
+            "JOB-3: [1/4] daftar load_date=%s diterima: %d item, durasi=%.1fs",
+            load_date, len(items), time.monotonic() - t0,
+        )
+
+        log.info("JOB-3: [2/4] filter campaign & tiket kosong (load_date=%s)", load_date)
+        filtered, skip = _job3_filter_items(items)
+        stats["skip_items"] += skip
+        date_groups = _group_items_by_id(filtered)
+        new_ids = _merge_groups(groups, group_dates, date_groups, load_date)
+        log.info(
+            "JOB-3: load_date=%s: %d item '%s' valid -> %d grup id (%d id baru)",
+            load_date, len(filtered), ", ".join(sorted(JOB3_TARGET_CAMPAIGNS)),
+            len(date_groups), new_ids,
+        )
+
+    if failed_dates:
+        log.error(
+            "JOB-3: daftar GAGAL diambil untuk %d/%d load_date: %s",
+            len(failed_dates), len(load_dates), ", ".join(failed_dates),
+        )
+    log.info(
+        "JOB-3: total %d grup id dari %d load_date (%s)",
+        len(groups), len(stats["load_dates"]), ", ".join(stats["load_dates"]) or "-",
     )
 
     warm_ids = [k for k in groups if not k.startswith("_no_id_")]
@@ -578,7 +869,6 @@ def run_job3() -> bool:
         len(warm_ids), WARM_MAX_WORKERS, time.monotonic() - t0,
     )
 
-    ok_groups, fail_groups, dup_groups = 0, 0, 0
     log.info("JOB-3: [4/4] download + upload %d grup", len(groups))
     for group_no, (group_key, group_items) in enumerate(groups.items(), 1):
         log.info(
@@ -596,21 +886,29 @@ def run_job3() -> bool:
                     group_key, len(wanted & existing), len(wanted),
                 )
             if existing is not None and wanted <= existing:
-                dup_groups += 1
+                stats["dup_groups"] += 1
                 log.info("JOB-3: skip id=%s (sudah diupload, %d file)", group_key, len(wanted))
                 continue
 
+        ticket_id = _report_ticket_id(group_key, group_items)
+        load_date = group_dates.get(group_key)
         downloaded = []
+        download_errors: dict = {}
         for it in group_items:
             tiket_id = str(it.get("tiket_id") or "").strip()
             try:
                 downloaded.append(_download_pdf(tiket_id))
                 log.info("JOB-3: download OK id=%s tiket=%s", group_key, tiket_id)
             except Exception as e:
+                download_errors[tiket_id] = _error_text(e)
                 log.error("JOB-3: GAGAL download id=%s tiket=%s: %s", group_key, tiket_id, e)
 
         if not downloaded:
-            fail_groups += 1
+            stats["fail_groups"] += 1
+            stats["groups"].append(_job3_problem(
+                ticket_id, load_date, "download_gagal",
+                list(download_errors), list(download_errors.values()),
+            ))
             log.error(
                 "JOB-3: grup id=%s GAGAL total (0/%d file ter-download)",
                 group_key, len(group_items),
@@ -622,28 +920,44 @@ def run_job3() -> bool:
                 downloaded,
                 NTB_UPLOAD_CAMPAIGN if _is_ntb_group(group_items) else UPLOAD_CAMPAIGN,
             )
-            ok_groups += 1
+            stats["ok_groups"] += 1
             if len(downloaded) < len(group_items):
+                stats["groups"].append(_job3_problem(
+                    ticket_id, load_date, "upload_sebagian",
+                    list(download_errors), list(download_errors.values()),
+                ))
                 log.warning(
                     "JOB-3: grup id=%s upload SEBAGIAN (%d/%d file ter-download)",
                     group_key, len(downloaded), len(group_items),
                 )
         except Exception as e:
-            fail_groups += 1
+            stats["fail_groups"] += 1
+            stats["groups"].append(_job3_problem(
+                ticket_id, load_date, "upload_gagal",
+                [str(it.get("tiket_id") or "").strip() for it in group_items],
+                [_error_text(e)],
+            ))
             log.error(
                 "JOB-3: GAGAL upload grup id=%s (%d file): %s",
                 group_key, len(downloaded), e,
             )
 
     log.info(
-        "JOB-3: selesai ok_groups=%s fail_groups=%s dup_groups=%s skip_item=%s",
-        ok_groups, fail_groups, dup_groups, skip,
+        "JOB-3: selesai ok_groups=%s fail_groups=%s dup_groups=%s skip_item=%s "
+        "load_date_ok=%s load_date_gagal=%s",
+        stats["ok_groups"], stats["fail_groups"], stats["dup_groups"], stats["skip_items"],
+        ",".join(stats["load_dates"]) or "-", ",".join(failed_dates) or "-",
     )
-    log.info("==== END JOB-3 ====")
-    return fail_groups == 0
+    return stats["fail_groups"] == 0 and not failed_dates
 
 
-JOB_RUNNERS = {"job1": run_job1, "job2": run_job2, "job3": run_job3}
+# Runner menerima label slot (None = run manual --run). Hanya JOB-3 yang
+# memakainya (laporan ke App B); JOB-1/JOB-2 tidak berubah.
+JOB_RUNNERS = {
+    "job1": lambda slot: run_job1(),
+    "job2": lambda slot: run_job2(),
+    "job3": run_job3,
+}
 
 
 # ==============================================================
@@ -651,7 +965,8 @@ JOB_RUNNERS = {"job1": run_job1, "job2": run_job2, "job3": run_job3}
 # ==============================================================
 def _execute(job_name: str, slot: Optional[str]) -> bool:
     """Jalankan 1 job dengan lock per job (+ lock global bila JOB_SERIAL).
-    slot=None berarti run manual (--run): tidak dicek/dicatat di state file."""
+    slot=None berarti run manual (--run): tidak dicek/dicatat di state file.
+    slot diteruskan ke runner (JOB-3 memakainya di laporan ke App B)."""
     run_label = f"slot={slot}" if slot else "manual"
     with _LockGuard(job_name) as acquired:
         if not acquired:
@@ -663,12 +978,13 @@ def _execute(job_name: str, slot: Optional[str]) -> bool:
             log.info("%s: lock didapat (%s, JOB_SERIAL=%s)", job_name.upper(), run_label, JOB_SERIAL)
             if slot and _slot_done(job_name, slot):
                 log.info("%s: %s sudah dijalankan proses lain, skip", job_name.upper(), run_label)
+                _handled_slots[job_name].add(slot)
                 return True
             t0 = time.monotonic()
             ok = False
             result = "GAGAL"
             try:
-                ok = JOB_RUNNERS[job_name]()
+                ok = JOB_RUNNERS[job_name](slot)
                 result = "SUKSES" if ok else "TIDAK SUKSES"
             except Exception:
                 log.exception("%s: exception tak terduga", job_name.upper())
@@ -684,6 +1000,12 @@ def _execute(job_name: str, slot: Optional[str]) -> bool:
 
 def _run_tick():
     """Satu siklus pengecekan jadwal seluruh job."""
+    # Catat slot terlewat dulu, supaya JOB-3 yang jalan di siklus ini ikut melaporkannya.
+    for job_name in JOB_SCHEDULE:
+        try:
+            _check_missed_slots(job_name)
+        except Exception:
+            log.exception("%s: gagal cek slot terlewat (diabaikan)", _job_label(job_name))
     for job_name in JOB_SCHEDULE:
         if _shutdown_requested:
             break
@@ -722,6 +1044,12 @@ def main():
         "Scheduler daemon aktif (TZ=%s, poll=%ds, serial=%s, grace=%dm) | jadwal=%s",
         TZ, POLL_INTERVAL_SEC, JOB_SERIAL, MISFIRE_GRACE_MIN, schedule_summary,
     )
+    log.info(
+        "JOB-3: lookback=%d hari, include_today=%s, laporan=%s",
+        JOB3_LOOKBACK_DAYS, JOB3_INCLUDE_TODAY, INTAKE_REPORT_URL or "nonaktif",
+    )
+    # Slot terlewat hanya dinilai untuk slot sesudah daemon start.
+    _start_slot_tracking(_now())
 
     while not _shutdown_requested:
         try:

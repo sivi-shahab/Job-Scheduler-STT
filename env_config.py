@@ -1,9 +1,11 @@
 """Pembaca konfigurasi bersama untuk scheduler_jobs.py (scheduler),
 refresh_recording_tms_api.py (Job 1) dan process_recording.py (Job 2).
 
-Semua parameter ada di .env, tidak ada default di kode. File ini harus berada
-satu folder dengan script yang memakainya. Env yang sudah ada (mis. diwarisi
-dari scheduler, atau dari container) tidak ditimpa oleh .env.
+Parameter lama wajib ada di .env, tanpa default di kode (env(), env_int(), ...).
+Key baru yang ditambahkan belakangan dibaca lewat env_opt*() dengan default,
+supaya .env / ConfigMap lama yang belum memuatnya tetap jalan. File ini harus
+berada satu folder dengan script yang memakainya. Env yang sudah ada (mis.
+diwarisi dari scheduler, atau dari container) tidak ditimpa oleh .env.
 
 Sengaja tanpa python-dotenv supaya tidak butuh dependency tambahan di server
 air-gapped.
@@ -11,6 +13,7 @@ air-gapped.
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 ENV_FILE = Path(__file__).resolve().parent / ".env"
 
@@ -57,3 +60,28 @@ def env_bool(key: str) -> bool:
 def env_list(key: str) -> list[str]:
     """Daftar dipisah koma (spasi tepi & item kosong dibuang)."""
     return [x.strip() for x in env(key).split(",") if x.strip()]
+
+
+def env_opt(key: str, default: Optional[str] = None) -> Optional[str]:
+    """Nilai OPSIONAL: key yang tidak ada -> ``default`` (script tetap jalan).
+    Nilai kosong (``KEY=``) dikembalikan apa adanya sebagai string kosong."""
+    return os.environ.get(key, default)
+
+
+def env_opt_int(key: str, default: int) -> int:
+    """Bilangan bulat opsional: key tidak ada / kosong -> ``default``."""
+    raw = (env_opt(key) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        sys.exit(f"Konfigurasi '{key}'='{raw}' harus bilangan bulat")
+
+
+def env_opt_bool(key: str, default: bool) -> bool:
+    """Boolean opsional: key tidak ada / kosong -> ``default``."""
+    raw = (env_opt(key) or "").strip()
+    if not raw:
+        return default
+    return raw.lower() in ("1", "true", "yes")

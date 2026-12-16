@@ -149,9 +149,13 @@ cd /home/sys-adm && \
 
 Job HTTP murni, tidak memanggil subprocess. Urutannya:
 
-1. **Ambil daftar** — `GET {RECORDING_API_URL}`. Response diharapkan JSON dengan
-   field `items`, `load_date`, `context`, `count`. Gagal di langkah ini →
-   seluruh job berhenti, return `False`.
+1. **Ambil daftar per tanggal** — `GET {RECORDING_API_URL}?load_date=YYYY-MM-DD`
+   untuk H-1 s/d H-`JOB3_LOOKBACK_DAYS` (bawaan 3; plus H-0 lebih dulu bila
+   `JOB3_INCLUDE_TODAY=true`), tanggal dihitung di `SCHEDULER_TIMEZONE`.
+   Response diharapkan JSON dengan field `items`, `load_date`, `context`, `count`.
+   Tanggal yang gagal diambil hanya di-log; tanggal lain tetap diproses (return
+   `False`). Grup dari semua tanggal digabung per `id` (item dedup per
+   `tiket_id`); id yang sudah lengkap di App B dilewati oleh cek duplikat.
 2. **Filter** — item dibuang bila `context` (lowercase, di-trim) ≠ `"cashline"`
    atau `tiket_id` kosong. Jumlah yang dibuang dihitung sebagai `skip_item`.
 3. **Grouping** — `_group_items_by_id()` mengelompokkan item berdasarkan field
@@ -179,7 +183,16 @@ Job HTTP murni, tidak memanggil subprocess. Urutannya:
      `id` dengan 3 file menjadi **1 Result dengan `num_calls=3`**, bukan 3 Result
      terpisah. Kalau sebagian file gagal di-download, upload tetap jalan dengan
      file yang ada dan dicatat sebagai `upload SEBAGIAN`.
-6. Return `True` bila `fail_groups == 0`.
+6. Return `True` bila `fail_groups == 0` dan semua tanggal berhasil diambil.
+7. **Laporan ke App B (best-effort)** — `POST {INTAKE_REPORT_URL}` (JSON, Bearer
+   yang sama dengan upload, retry sekali bila 401): slot, waktu, `load_dates`,
+   ringkasan grup, grup bermasalah (`download_gagal` / `upload_sebagian` /
+   `upload_gagal`) dan slot terlewat. Gagal lapor hanya WARNING.
+
+**Slot terlewat:** di mode daemon, slot (job apa pun) sesudah daemon start yang
+lewat `MISFIRE_GRACE_MIN` tanpa pernah dijalankan dicatat sekali sebagai WARNING
+`JOB-3: slot 2026-12-16 12:30 terlewat (lewat grace 15 menit)` dan disimpan di
+memori sampai terkirim di laporan JOB-3 berikutnya.
 
 **Autentikasi App B:** `_appb_login()` melakukan `POST {APPB_LOGIN_URL}` dengan
 body JSON; jika responsnya ≥ 400 diulang dengan body form-urlencoded
@@ -208,6 +221,9 @@ memerlukan restart service.
 | `APPB_PASSWORD` | *(kosong)* | Wajib |
 | `PDF_WORK_DIR` | `/home/sys-adm/tms_pdf` | Folder simpan PDF, dibuat otomatis |
 | `HTTP_TIMEOUT` | `60` | Timeout detik untuk semua request Job-3 |
+| `JOB3_LOOKBACK_DAYS` | `3` (opsional) | Job-3 mengambil load_date H-1 s/d H-N; `1` = perilaku lama (hanya H-1). Samakan dengan worker App B |
+| `JOB3_INCLUDE_TODAY` | `false` (opsional) | `true` = ikut ambil H-0 sebelum H-1 |
+| `INTAKE_REPORT_URL` | path `UPLOAD_API_URL` diganti `/pipeline/intake_report` (opsional) | Laporan run Job-3 ke App B; di-set kosong = nonaktif |
 
 Konstanta yang **tidak** bisa diatur lewat env (harus edit kode):
 `LOG_DIR`, `STATE_FILE`, `LOCK_FILE`, `JOB1_CMD`, `JOB2_CMD`, `RETRIES`,
